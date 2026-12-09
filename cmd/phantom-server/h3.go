@@ -31,7 +31,7 @@ import (
 //
 // A Phantom stream is an HTTP/3 CONNECT request carrying
 // "Proxy-Authorization: Bearer <SHA-224 hex>". After a 200 response the
-// request stream carries the ordinary Phantom request header and payload.
+// request stream carries a stream request (command + address) and payload.
 // Every other request — including a CONNECT with a wrong or missing
 // password — is reverse-proxied to the fallback web server, so a prober sees
 // an ordinary HTTP/3 website.
@@ -76,8 +76,9 @@ func (h *h3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	str := streamer.HTTPStream()
 	conn := &transport.H3StreamConn{Str: str, Local: h.local, Remote: remote}
-	// Same path as smux streams: parse the inner Phantom header and relay.
-	handleConn(conn, h.auth, h.limiter, h.metrics, "h3", func() {})
+	// Same as an smux stream of an authenticated session: a stream request
+	// (command + address), then payload.
+	handleStream(conn, newUser(hash, h.metrics), func() {})
 }
 
 func udpAddrFromString(s string) net.Addr {

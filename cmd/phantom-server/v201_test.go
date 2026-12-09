@@ -24,7 +24,7 @@ func TestV201ShortProbesAnsweredImmediately(t *testing.T) {
 	}{
 		{"HTTP/1.0 GET (18 B)", "http/1.1", "GET / HTTP/1.0\r\n\r\n", "FALLBACK"},
 		{"HTTP/1.1 GET (27 B)", "http/1.1", "GET / HTTP/1.1\r\nHost: x\r\n\r\n", "FALLBACK"},
-		{"h2 preface + SETTINGS (33 B)", "h2", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00", "FALLBACK-H2"},
+		{"h2 preface + SETTINGS (33 B)", "http/1.1", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00", "FALLBACK"},
 		{"one byte", "http/1.1", "\x16", "FALLBACK"},
 	} {
 		cfg := h.tlsCli.Clone()
@@ -161,22 +161,20 @@ func TestV201UDPTargetsEviction(t *testing.T) {
 	}
 }
 
-// Multiplexing schemes of third-party clients are refused at once, without
-// resolving their pseudo-domains.
+// Unsupported multiplexing (Xray Mux.Cool) is refused at once, without
+// resolving its pseudo-domain.
 func TestV201ClientMuxRefusedQuickly(t *testing.T) {
 	h := startServer(t, 1000)
-	for _, host := range []string{"sp.mux.sing-box.arpa", "v1.mux.cool", "MUX_CONN"} {
-		c, err := tls.Dial("tcp", h.addr, h.tlsCli)
-		if err != nil {
-			t.Fatal(err)
-		}
-		start := time.Now()
-		c.Write(header(testPassword, host, 444))
-		c.SetDeadline(time.Now().Add(3 * time.Second))
-		_, err = c.Read(make([]byte, 1))
-		c.Close()
-		if err == nil || isTimeout(err) || time.Since(start) > 500*time.Millisecond {
-			t.Fatalf("%s: %v after %v", host, err, time.Since(start))
-		}
+	c, err := tls.Dial("tcp", h.addr, h.tlsCli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	c.Write(header(testPassword, "v1.mux.cool", 9527))
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	_, err = c.Read(make([]byte, 1))
+	c.Close()
+	if err == nil || isTimeout(err) || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("%v after %v", err, time.Since(start))
 	}
 }

@@ -1,20 +1,20 @@
 # Phantom
 
-![Version](https://img.shields.io/badge/version-v2.0.1-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)
+![Version](https://img.shields.io/badge/version-v3.0.0-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)
 
 **A next-generation encrypted transport, built from the ground up for speed,
 stealth and security — with its own native `phantom://` protocol.**
 
 One connection carries every request. QUIC that speaks standard HTTP/3. A TLS
 handshake modelled on Chrome's, with post-quantum key exchange. A server that
-looks like an ordinary website to anyone who probes it — over HTTP/1.1,
-HTTP/2 or HTTP/3. And a compact codebase (about 5,000 lines of Go) that you
-can actually audit.
+looks like an ordinary website to anyone who probes it, and serves nothing
+else before the password is checked. And a compact codebase (about 6,000
+lines of Go) that you can actually audit.
 
 > [!NOTE]
 > Use **`phantom://`** links for the full feature set. `trojan://` links are a
 > temporary compatibility option for apps that don't support Phantom yet —
-> basic proxying only, and may be removed in a future release.
+> fewer features, and may be removed in a future release.
 
 ---
 
@@ -40,13 +40,14 @@ can actually audit.
 - **Browser-grade TLS fingerprint** (TCP and WebSocket modes) — a Chrome
   ClientHello via uTLS (its newest Chrome profile, Chrome 133), including the
   post-quantum X25519MLKEM768 key share.
-- **Nothing says "Phantom"** — standard ALPN (`h2`, `http/1.1`, `h3`), a
+- **Nothing says "Phantom"** — standard ALPN (`http/1.1`; `h3` for QUIC), a
   neutral self-signed certificate on new installs, and QUIC streams that are
   ordinary HTTP/3 `CONNECT` requests.
-- **Active-probe defense** — anything that is not a valid Phantom client is
-  handed to a real web server over the protocol it asked for (HTTP/1.1,
-  HTTP/2 or HTTP/3). Scanners see a normal website.
-- **CDN-ready WebSocket mode** on an innocuous API path.
+- **Active-probe defense** — nothing is reachable before the password is
+  checked; everything else, down to a one-byte probe, goes straight to a real
+  web server (HTTP/1.1, or HTTP/3 over QUIC). Scanners see a normal website,
+  answered as fast as the website itself answers.
+- **CDN-ready WebSocket mode** on a random path that only your clients know.
 
 ### 🔒 Built for security
 - **Certificate pinning** — real man-in-the-middle protection even on
@@ -91,6 +92,7 @@ toolchain):
 
 | Measure | Before | Now |
 |:---|:---|:---|
+| New connection via a `trojan://` app, 100 ms RTT³ | 306 ms (no mux) | **102 ms** (app mux on, v3.0) |
 | Memory per idle proxied connection¹ | 87.5 KiB (v1.3.1) | **27.9 KiB** (v2.0) |
 | Server cost of an idle, connected client | forever (v1.3.1) | **released after 5 min** (v2.0) |
 | UDP sockets per association | 1 per destination (v1.3.1) | **1** (v2.0) |
@@ -103,7 +105,11 @@ toolchain):
 
 ¹ End-to-end test with client, server and target in one process; the server's
 own share is smaller. ² In-memory micro-benchmark of the relay loop alone, so
-it is not comparable with the network figures above.
+it is not comparable with the network figures above. ³ Time to the first
+response byte of a new proxied connection over an emulated 100 ms path:
+without mux every connection needs its own TCP and TLS handshakes; with
+sing-box / mihomo multiplex it is one round trip. `phantom://` always works
+this way.
 
 ---
 
@@ -113,10 +119,15 @@ it is not comparable with the network figures above.
 |:---|:---:|:---:|
 | TCP & UDP proxying | ✅ | ✅ |
 | Native QUIC transport (as standard HTTP/3) | ✅ | — |
-| Multiplexed streams (no handshake per request) | ✅ | — |
-| Per-stream flow control (no head-of-line blocking) | ✅ | — |
+| Multiplexed streams (no handshake per request) | ✅ | if the app's mux is on¹ |
+| Per-stream flow control (no head-of-line blocking) | ✅ | `h2mux` only |
+| Browser-grade TLS fingerprint | ✅ | depends on the app |
 | Adaptive multi-session pool | ✅ | — |
 | Future protocol features | ✅ | — |
+
+¹ sing-box and mihomo (Clash Meta) "multiplex" with `smux` or `h2mux` (the
+sing-box default), with or without padding, and trojan-go-style mux. Xray's
+mux and `yamux` are not supported: turn mux off in those apps.
 
 ---
 
@@ -146,7 +157,9 @@ Run it again to manage the server:
 **Upgrading?** Choose `[2]`: it installs the latest release and keeps every
 user, password and certificate, so existing links keep working. From 1.x it
 also moves the service to the unprivileged `phantom` user and enables
-DNS-over-TLS. QUIC users need phantom-client 2.0 (QUIC now runs over HTTP/3).
+DNS-over-TLS. **From 3.0 phantom-client and phantom-server must both be 3.0**
+(the session is now authenticated before anything else); `trojan://` apps
+are not affected.
 Self-signed servers installed before 2.0 keep their old certificate (named
 "phantom") so that pinned clients keep working; reinstall with `[1]` to get a
 neutral one (clients then need the new fingerprint).
@@ -169,7 +182,6 @@ disconnecting anyone else.
     "cert_file": "/path/to/cert.pem",
     "key_file": "/path/to/key.pem",
     "fallback_addr": "127.0.0.1:8080",
-    "fallback_h2_addr": "127.0.0.1:8081",
     "dns_over_tls": ["9.9.9.9", "149.112.112.112"],
     "dns_tls_name": "dns.quad9.net",
     "transport": "tcp"
@@ -216,7 +228,6 @@ Without the pin, `verify: false` does not check who you are talking to.
 | `allow_lan_socks5` | client | `false` | allow SOCKS5 on a non-loopback address (it has no password!) |
 | `trust_proxy_headers` | server | `false` | trust `X-Real-IP` / `X-Forwarded-For` — only behind your own reverse proxy |
 | `allow_private_targets` | server | `false` | let clients reach private / internal addresses |
-| `fallback_h2_addr` | server | — | HTTP/2 (prior-knowledge) web server for probers that negotiate `h2`; empty = `fallback_addr` |
 | `dns_over_tls` | server | — | DoT resolver IPs (port 853 default); empty = system resolver (plaintext) |
 | `dns_tls_name` | server | — | certificate name of the DoT resolvers, e.g. `dns.quad9.net` |
 
@@ -251,11 +262,11 @@ kill -HUP $(pgrep phantom-server)              # reload users + certificate
 | Client | Platform | `phantom://` | `trojan://` (temporary) |
 |:---|:---|:---|:---|
 | phantom-client | All | ✅ | — |
-| Shadowrocket | iOS | Pending | ✅ basic |
-| NekoBox | Android | Pending | ✅ basic |
-| v2rayN | Windows | Pending | ✅ basic |
-| Clash Meta / Mihomo | All | Pending | ✅ basic |
-| sing-box | All | Pending | ✅ basic |
+| Shadowrocket | iOS | Pending | ✅ |
+| NekoBox | Android | Pending | ✅ (mux: smux / h2mux) |
+| v2rayN | Windows | Pending | ✅ (turn Xray mux off) |
+| Clash Meta / Mihomo | All | Pending | ✅ (mux: smux / h2mux) |
+| sing-box | All | Pending | ✅ (mux: smux / h2mux) |
 
 ### Bring `phantom://` to your client
 

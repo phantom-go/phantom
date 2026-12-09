@@ -198,7 +198,7 @@ download_phantom() {
 # 7. Configure Nginx (Preserve default welcome page, enable HTTP/2)
 # ============================================================
 configure_nginx() {
-    info "Configuring Nginx fallback server (default welcome page with HTTP/2)..."
+    info "Configuring Nginx fallback server (default welcome page)..."
 
     mkdir -p "$WEB_ROOT"
     if [ ! -f "$WEB_ROOT/index.html" ] && [ ! -f "$WEB_ROOT/index.nginx-debian.html" ]; then
@@ -226,35 +226,13 @@ EOF
         rm -f /etc/nginx/conf.d/welcome.conf 2>/dev/null || true
     fi
 
-    # Two backends for the fallback site: HTTP/1.1 on :8080 and HTTP/2
-    # (prior knowledge) on :8081. phantom-server sends a prober to the one
-    # matching the ALPN it negotiated, so h2 probers get a real HTTP/2 reply.
+    # The fallback site: HTTP/1.1 on 127.0.0.1:8080. phantom-server's TCP
+    # listener offers HTTP/1.1 only (an HTTP/2 server would have to speak
+    # first, which a proxy server cannot), so no HTTP/2 backend is needed.
     # Alt-Svc advertises HTTP/3, as any site that serves QUIC on :443 does.
-    NGINX_H2=true
-    local h2_listen="listen 127.0.0.1:8081 http2 default_server;"
-    local h2_on=""
-    if [ "$(nginx_http2_style)" = "on" ]; then
-        h2_listen="listen 127.0.0.1:8081 default_server;"
-        h2_on="http2 on;"
-    fi
     cat > "$nginx_conf" <<EOF
 server {
     listen 127.0.0.1:8080 default_server;
-    server_name _;
-    server_tokens off;
-    add_header Alt-Svc 'h3=":443"; ma=86400' always;
-
-    root $WEB_ROOT;
-    index index.html index.htm index.nginx-debian.html;
-
-    location / {
-        try_files \$uri \$uri/ =404;
-    }
-}
-
-server {
-    $h2_listen
-    $h2_on
     server_name _;
     server_tokens off;
     add_header Alt-Svc 'h3=":443"; ma=86400' always;
@@ -270,26 +248,6 @@ EOF
 
     if [ "$OS" = "debian" ]; then
         ln -sf /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default 2>/dev/null || true
-    fi
-
-    if ! nginx -t 2>/dev/null; then
-        warn "Modern HTTP/2 syntax not supported, falling back to HTTP/1.1 only."
-        NGINX_H2=false
-        cat > "$nginx_conf" <<EOF
-server {
-    listen 127.0.0.1:8080 default_server;
-    server_name _;
-    server_tokens off;
-    add_header Alt-Svc 'h3=":443"; ma=86400' always;
-
-    root $WEB_ROOT;
-    index index.html index.htm index.nginx-debian.html;
-
-    location / {
-        try_files \$uri \$uri/ =404;
-    }
-}
-EOF
     fi
 
     systemctl restart nginx
@@ -347,8 +305,6 @@ generate_config() {
             -addext "subjectAltName=$san" 2>/dev/null)
     fi
 
-    FALLBACK_H2="127.0.0.1:8081"
-    [ "${NGINX_H2:-true}" = true ] || FALLBACK_H2=""
     WS_PATH=$(random_ws_path)
     install -m 640 -o root -g "$PHANTOM_USER" /dev/null "$CONFIG_DIR/config.json"
     cat > "$CONFIG_DIR/config.json" <<EOF
@@ -359,7 +315,6 @@ generate_config() {
     "cert_file": "$CERT_FILE",
     "key_file": "$KEY_FILE",
     "fallback_addr": "127.0.0.1:8080",
-    "fallback_h2_addr": "$FALLBACK_H2",
     "ws_path": "$WS_PATH",
     "dns_over_tls": ["9.9.9.9", "149.112.112.112"],
     "dns_tls_name": "dns.quad9.net"
@@ -436,18 +391,6 @@ fix_permissions() {
         [ -f "$f" ] && chown root:root "$f" && chmod 600 "$f"
     done
     return 0
-}
-
-# Prints "on" when nginx supports the `http2 on;` directive (>= 1.25.1),
-# "listen" when it needs the older `listen ... http2` form.
-nginx_http2_style() {
-    local v
-    v=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-    if [ -n "$v" ] && [ "$(printf '%s\n1.25.1\n' "$v" | sort -V | head -1)" = "1.25.1" ]; then
-        echo on
-    else
-        echo listen
-    fi
 }
 
 # ============================================================
@@ -804,7 +747,7 @@ reload_service() {
 # Shown under every trojan:// link.
 print_trojan_notice() {
     echo -e "${YELLOW}  Note: trojan:// is a temporary compatibility option for apps${NC}"
-    echo -e "${YELLOW}  without phantom:// support. Basic proxying only; it may be${NC}"
+    echo -e "${YELLOW}  without phantom:// support. Fewer features; it may be${NC}"
     echo -e "${YELLOW}  removed in a future release. Prefer the phantom:// link.${NC}"
 }
 
@@ -1008,18 +951,17 @@ migrate_config() {
         install_cert_hook "$le_domain"
         echo "$le_domain" > "$DOMAIN_FILE"
     fi
-    local h2=""
-    [ "${NGINX_H2:-true}" = true ] && h2="127.0.0.1:8081"
-    python3 - "$CONFIG_DIR/config.json" "$TLS_DIR" "${le_domain:-}" "$h2" "$(random_ws_path)" <<'PYEOF'
+    python3 - "$CONFIG_DIR/config.json" "$TLS_DIR" "${le_domain:-}" "$(random_ws_path)" <<'PYEOF'
 import json, sys
-path, tls_dir, le_domain, h2, ws_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+path, tls_dir, le_domain, ws_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with open(path) as f:
     cfg = json.load(f)
 srv = cfg.setdefault("server", {})
 if le_domain:
     srv["cert_file"] = tls_dir + "/cert.pem"
     srv["key_file"] = tls_dir + "/key.pem"
-srv["fallback_h2_addr"] = h2
+# 3.0: the HTTP/2 fallback backend is gone (TCP offers HTTP/1.1 only).
+srv.pop("fallback_h2_addr", None)
 # A server already in WebSocket mode keeps its path (its clients use it);
 # phantom-server warns if that is still the old shared default.
 if not srv.get("ws_path") and srv.get("transport") != "ws":
@@ -1056,7 +998,8 @@ upgrade() {
     info "targets with DNS-over-TLS (Quad9). To use another resolver, edit"
     info "dns_over_tls / dns_tls_name in $CONFIG_DIR/config.json and run:"
     info "  systemctl reload phantom-server-tcp phantom-server-quic"
-    warn "QUIC clients must be updated to phantom-client 2.0 (QUIC now runs over HTTP/3)."
+    warn "phantom-client must be updated to 3.0 as well (protocol 0.4: the session is authenticated first)."
+    info "trojan:// apps keep working; sing-box / mihomo multiplex (smux, h2mux) is now supported."
 }
 
 # ============================================================

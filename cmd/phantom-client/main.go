@@ -73,6 +73,7 @@ func main() {
 		log.Warn("config file is readable by other users and contains the password; run: chmod 600 " + *configPath)
 	}
 	passwordHash = protocol.HashPassword(cfg.Client.Password)
+	sessionHeader = buildSessionHeader(passwordHash)
 	if !cfg.Client.VerifyEnabled() && cfg.Client.PinnedCertSHA256 == "" {
 		log.Warn("verify=false without pinned_cert_sha256: the server is NOT authenticated and the tunnel is open to man-in-the-middle attacks")
 	}
@@ -325,14 +326,59 @@ func dialSmuxSession(cfg *config.Config) (pooledSession, error) {
 		conn = wsConn
 	}
 
-	// 3. Bind the smux multiplexer onto the secure tunnel.
-	sess, err := smux.Client(conn, transport.MuxConfig(transport.ClientMuxVersion))
+	// 3. Authenticate the session, then bind the smux multiplexer onto it.
+	//    The session header travels with the first smux frame (one TLS
+	//    record instead of two).
+	sess, err := smux.Client(&headerConn{Conn: conn, header: sessionHeader}, transport.MuxConfig(transport.ClientMuxVersion))
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
 
 	return &smuxSession{sess: sess, conn: conn}, nil
+}
+
+// sessionHeader opens a multiplexed session (protocol 0.4): the password
+// hash with CmdMux. Every stream then carries only a stream request.
+var sessionHeader []byte
+
+func buildSessionHeader(hash string) []byte {
+	b, err := protocol.AppendHeader(nil, &protocol.Header{
+		PasswordHash: hash,
+		Request:      protocol.Request{Command: protocol.CmdMux, Address: protocol.MuxAddress},
+	})
+	if err != nil {
+		panic(err) // constant input
+	}
+	return b
+}
+
+// headerConn prepends header to the first Write.
+type headerConn struct {
+	net.Conn
+	mu     sync.Mutex
+	header []byte
+	sent   atomic.Bool
+}
+
+func (c *headerConn) Write(b []byte) (int, error) {
+	if c.sent.Load() {
+		return c.Conn.Write(b)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sent.Load() {
+		return c.Conn.Write(b)
+	}
+	buf := make([]byte, 0, len(c.header)+len(b))
+	buf = append(append(buf, c.header...), b...)
+	n, err := c.Conn.Write(buf)
+	c.sent.Store(true)
+	n -= len(c.header)
+	if n < 0 {
+		n = 0
+	}
+	return n, err
 }
 
 func runQUIC(cfg *config.Config, ln net.Listener) {
@@ -455,16 +501,10 @@ func handleClientConn(conn net.Conn, pool *sessionPool, cfg *config.Config) {
 		return
 	}
 
-	header := &protocol.Header{
-		PasswordHash: passwordHash,
-		Request: protocol.Request{
-			Command: cmd,
-			Address: addr,
-		},
-	}
-
-	if err := protocol.WriteHeader(stream, header); err != nil {
-		log.Debug("write header", "err", err)
+	// The session is already authenticated: a stream carries only the
+	// request (command + address).
+	if err := protocol.WriteRequest(stream, &protocol.Request{Command: cmd, Address: addr}); err != nil {
+		log.Debug("write request", "err", err)
 		return
 	}
 
