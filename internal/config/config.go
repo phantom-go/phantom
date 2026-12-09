@@ -11,6 +11,11 @@ import (
 	"time"
 )
 
+// LegacyWSPath is the WebSocket path used when ws_path is not set. It is the
+// same on every server, so a prober can look for it; the installer writes a
+// random ws_path instead, and phantom-server warns when this one is in use.
+const LegacyWSPath = "/api/v1/stream"
+
 // Thin wrappers — kept as package-locals so the validation helpers
 // above can read like spec text without net. prefixes everywhere, and
 // so they remain trivially replaceable in tests if needed.
@@ -276,9 +281,10 @@ func (c *Config) Validate() error {
 		if len(c.Server.DNSOverTLS) > 0 && c.Server.DNSTLSName == "" {
 			return fmt.Errorf("server.dns_tls_name is required when server.dns_over_tls is set")
 		}
-		// Set a stealthy default path if transport is websocket
+		// Fall back to the old shared default for configs written before
+		// 2.0.1; the server warns about it (see LegacyWSPath).
 		if c.Server.Transport == "ws" && c.Server.WSPath == "" {
-			c.Server.WSPath = "/api/v1/stream"
+			c.Server.WSPath = LegacyWSPath
 		}
 	}
 
@@ -325,9 +331,10 @@ func (c *Config) Validate() error {
 		if c.Client.SessionGrowthThreshold < 0 {
 			return fmt.Errorf("client.session_growth_threshold must be >= 1")
 		}
-		// Set a stealthy default path if transport is websocket
+		// Must match the server; the installer gives the server a random
+		// path, which then has to be copied here.
 		if c.Client.Transport == "ws" && c.Client.WSPath == "" {
-			c.Client.WSPath = "/api/v1/stream"
+			c.Client.WSPath = LegacyWSPath
 		}
 
 		// Verify the SOCKS5 listener is loopback-only unless the

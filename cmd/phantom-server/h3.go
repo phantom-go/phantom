@@ -69,10 +69,12 @@ func (h *h3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusOK)
-	str, err := streamer.HTTPStream()
-	if err != nil {
+	// Since quic-go 0.66 HTTPStream does not send the response header
+	// itself; flush the 200 first, then take over the stream.
+	if err := http.NewResponseController(w).Flush(); err != nil {
 		return
 	}
+	str := streamer.HTTPStream()
 	conn := &transport.H3StreamConn{Str: str, Local: h.local, Remote: remote}
 	// Same path as smux streams: parse the inner Phantom header and relay.
 	handleConn(conn, h.auth, h.limiter, h.metrics, "h3", func() {})

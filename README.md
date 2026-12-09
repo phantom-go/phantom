@@ -1,6 +1,6 @@
 # Phantom
 
-![Version](https://img.shields.io/badge/version-v2.0.0-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.11%2B-00ADD8)
+![Version](https://img.shields.io/badge/version-v2.0.1-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)
 
 **A next-generation encrypted transport, built from the ground up for speed,
 stealth and security — with its own native `phantom://` protocol.**
@@ -206,7 +206,7 @@ Without the pin, `verify: false` does not check who you are talking to.
 | Option | Side | Default | Meaning |
 |:---|:---|:---|:---|
 | `transport` | both | `tcp` | `tcp`, `ws` (WebSocket, for CDNs) or `quic` |
-| `ws_path` | both | `/api/v1/stream` | WebSocket path |
+| `ws_path` | both | random (installer) | WebSocket path; clients must use the server's path. Without one, the shared old default `/api/v1/stream` is used and the server warns |
 | `tls_fingerprint` | client | `HelloChrome_Auto` | also `HelloRandomized`; `HelloFirefox_Auto` / `HelloEdge_Auto` imitate outdated browsers and are not recommended |
 | `verify` | client | `true` | verify the server certificate against a CA |
 | `pinned_cert_sha256` | client | — | accept only this exact certificate |

@@ -48,21 +48,28 @@ func fallbackFor(alpn string) string {
 	return t.http1
 }
 
-// negotiatedALPN completes the TLS handshake if needed (bounded) and returns
-// the negotiated protocol. Non-TLS conns report "".
-func negotiatedALPN(conn net.Conn) string {
+// completeHandshake finishes the TLS handshake (bounded by handshakeTimeout)
+// and returns the negotiated ALPN protocol. Non-TLS conns (WebSocket) report
+// "" and no error.
+func completeHandshake(conn net.Conn) (string, error) {
 	tc, ok := conn.(*tls.Conn)
 	if !ok {
-		return ""
+		return "", nil
 	}
 	if !tc.ConnectionState().HandshakeComplete {
 		_ = tc.SetDeadline(time.Now().Add(handshakeTimeout))
 		if err := tc.Handshake(); err != nil {
-			return ""
+			return "", err
 		}
 		_ = tc.SetDeadline(time.Time{})
 	}
-	return tc.ConnectionState().NegotiatedProtocol
+	return tc.ConnectionState().NegotiatedProtocol, nil
+}
+
+// negotiatedALPN is completeHandshake without the error.
+func negotiatedALPN(conn net.Conn) string {
+	alpn, _ := completeHandshake(conn)
+	return alpn
 }
 
 // doFallback replays conn to the web server matching alpn.

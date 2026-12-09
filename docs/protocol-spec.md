@@ -17,7 +17,7 @@ phantom://password@host:port?params
 | Parameter | Values | Description |
 |-----------|--------|-------------|
 | `type` | `tcp`, `ws`, `quic` | Transport layer mode (see [Transport Layers](#transport-layers)) |
-| `path` | string | WebSocket path for `type=ws` (default `/api/v1/stream`) |
+| `path` | string | WebSocket path for `type=ws`; must match the server's `ws_path` (the installer generates a random one) |
 | `security` | `tls` | Transport security (always enabled) |
 | `sni` | string | TLS SNI (Server Name Indication) hostname |
 | `allowInsecure` | `0`, `1` | Skip TLS certificate verification (`1` = skip) |
@@ -133,6 +133,11 @@ direction, is framed as:
 [Length 2 bytes, big-endian] CRLF [Payload: Length bytes]
 ```
 
+A server remembers a bounded number of destinations per association (Phantom:
+256). When full it forgets idle (60 s) or least recently used destinations;
+replies from a forgotten destination are dropped until the client sends to it
+again.
+
 Each frame should be written in a single write. In server → client frames
 the address is the datagram's source.
 
@@ -147,12 +152,14 @@ the address is the datagram's source.
 ## Anti-Probe Behavior
 
 An invalid password hash or malformed handshake header triggers an immediate backend
-redirection. The incoming connection **MUST NOT** be abruptly reset. Instead, all
+redirection. Servers check the header byte by byte (the hash is lowercase
+hex) and redirect at the first byte that cannot belong to a header, so a short
+request is answered as quickly as the web server itself would answer it. The incoming connection **MUST NOT** be abruptly reset. Instead, all
 subsequent raw bytes are replayed transparently to a preconfigured fallback backend
 (e.g., a legitimate web server) to mitigate active-probing detection.
 
-A connection that completes TLS but sends nothing is closed after 60 seconds,
-the same as nginx's default `client_header_timeout`. Inside an established
+A connection that completes TLS but sends nothing is closed 60 seconds after it
+was accepted, the same as nginx's default `client_header_timeout`. Inside an established
 session, streams carrying malformed data or a wrong password count towards the
 source's ban; a stream closed without sending any data does not (clients
 should open a stream only once they have a request to send).

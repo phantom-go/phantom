@@ -68,20 +68,23 @@ var crlf = [2]byte{'\r', '\n'}
 
 var errInvalidCRLF = errors.New("invalid CRLF")
 
+// ErrNotHeader is returned by ParseHeader as soon as a byte arrives that
+// cannot be part of a header (the hash is lowercase hex).
+var ErrNotHeader = errors.New("not a phantom/trojan header")
+
 // ParseHeader parses the incoming Trojan handshake header from the client (Server side).
 //
-// The fixed-size prefix (hash + CRLF + command) is read with a single
-// ReadFull into a stack buffer, cutting the number of Read calls (each of
-// which goes through the TLS/smux/rewind layers) and heap allocations.
+// The fixed-size prefix (hash + CRLF + command) is validated byte by byte as
+// it arrives: the first byte that cannot belong to a header ends the parse
+// at once. Waiting for all 59 bytes instead held a short but complete
+// request such as "GET / HTTP/1.0\r\n\r\n" until the handshake timeout
+// before the website answered it — an easy timing fingerprint.
 func ParseHeader(r io.Reader) (*Header, error) {
 	sp := scratchPool.Get().(*scratch)
 	defer scratchPool.Put(sp)
 	fixed := sp[:HashLength+2+1]
-	if _, err := io.ReadFull(r, fixed); err != nil {
+	if err := readHeaderPrefix(r, fixed); err != nil {
 		return nil, err
-	}
-	if fixed[HashLength] != '\r' || fixed[HashLength+1] != '\n' {
-		return nil, errInvalidCRLF
 	}
 	h := &Header{PasswordHash: string(fixed[:HashLength])}
 	h.Request.Command = fixed[HashLength+2]
@@ -96,6 +99,48 @@ func ParseHeader(r io.Reader) (*Header, error) {
 		return nil, err
 	}
 	return h, nil
+}
+
+// readHeaderPrefix fills fixed (hash + CRLF + command), rejecting the first
+// invalid byte as soon as it is received. Like io.ReadFull it returns
+// io.ErrUnexpectedEOF for a truncated prefix.
+func readHeaderPrefix(r io.Reader, fixed []byte) error {
+	got := 0
+	for got < len(fixed) {
+		n, err := r.Read(fixed[got:])
+		for i := got; i < got+n; i++ {
+			if !validPrefixByte(i, fixed[i]) {
+				if i >= HashLength {
+					return errInvalidCRLF
+				}
+				return ErrNotHeader
+			}
+		}
+		got += n
+		if got == len(fixed) {
+			return nil
+		}
+		if err != nil {
+			if err == io.EOF && got > 0 {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func validPrefixByte(i int, b byte) bool {
+	switch {
+	case i < HashLength:
+		return '0' <= b && b <= '9' || 'a' <= b && b <= 'f'
+	case i == HashLength:
+		return b == '\r'
+	case i == HashLength+1:
+		return b == '\n'
+	default:
+		return true // command byte
+	}
 }
 
 // scratch is a reusable read buffer large enough for any address

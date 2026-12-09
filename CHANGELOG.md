@@ -4,6 +4,49 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [2.0.1] - 2026-12-09
+
+Security and bug-fix release. Every fix was reproduced against v2.0.0 first;
+each has a regression test. No configuration or client changes are needed.
+
+### Security
+- **Rebuilt with Go 1.26.12 and golang.org/x/net 0.64.0.** The v2.0.0
+  binaries (Go 1.26.11) were affected by GO-2026-7051 and three related
+  standard-library issues, reachable without a password through the
+  website fallback in WebSocket and QUIC modes: one request with a long
+  Unicode host name cost about 200 ms of CPU (8 such requests on one HTTP/2
+  connection: 812 ms; now 4 ms). TCP mode was not affected.
+- quic-go 0.66.0 (HTTP/3 correctness and AEAD integrity-limit fixes),
+  coder/websocket 1.8.16, golang.org/x/crypto 0.60.0, x/sys 0.50.0,
+  x/text 0.44.0. `go.mod` now requires Go 1.26.12, so source builds cannot
+  use an affected toolchain.
+
+### Privacy & anti-probing
+- **Short requests reach the website at once.** The server waited for 59
+  bytes before deciding, so a short but complete request (for example
+  `GET / HTTP/1.0` + blank line, or an HTTP/2 preface) was answered only
+  after 10 seconds — a real web server answers immediately. The header is now
+  checked byte by byte and anything else goes to the website without delay.
+- A silent connection is closed 60 s after it was accepted, like nginx; it
+  was 70 s (10 s handshake timeout + 60 s).
+- **WebSocket path is no longer the same everywhere.** The installer writes a
+  random `ws_path` (also added on upgrade unless the server already runs in
+  WebSocket mode) and shows it; clients in WebSocket mode must use the same
+  path. A server still using the old shared default `/api/v1/stream` logs a
+  warning with a random suggestion.
+
+### Fixed
+- **UDP stopped working after 256 destinations.** A UDP association never
+  forgot a destination, so long-lived ones (BitTorrent DHT, games, P2P)
+  silently dropped every new peer. When full, destinations idle for 60 s —
+  or failing that the least recently used one — are now forgotten.
+- A Trojan-compatible client that sends its header late (more than 10 s
+  after connecting, e.g. for a server-first application) is served instead of
+  being sent to the website; it now has until the 60-second limit.
+- Clients with multiplexing ("mux"/"multiplex") enabled failed with an
+  obscure DNS error. The server now refuses them at once and logs how to fix
+  the client (at most every 10 minutes).
+
 ## [2.0.0] - 2026-11-22
 
 Security, privacy and resource overhaul following a full audit of v1.3.1.

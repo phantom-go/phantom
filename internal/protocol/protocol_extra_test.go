@@ -2,8 +2,10 @@ package protocol
 
 import (
 	"bytes"
+	"io"
 	"net"
 	"testing"
+	"time"
 )
 
 type countingWriter struct {
@@ -91,5 +93,25 @@ func BenchmarkParseHeader(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		_, _ = ParseHeader(bytes.NewReader(raw))
+	}
+}
+
+// ParseHeader must reject a non-header the moment its first byte arrives,
+// not wait for 59 bytes (which a short HTTP request never sends).
+func TestParseHeaderRejectsEarly(t *testing.T) {
+	for _, first := range []string{"G", "P", "\x16", "\x01", "A", "0123456789abcdeF"} {
+		pr, pw := io.Pipe()
+		go pw.Write([]byte(first)) // and then nothing more
+		done := make(chan error, 1)
+		go func() { _, err := ParseHeader(pr); done <- err }()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("%q accepted", first)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%q: ParseHeader blocked waiting for more bytes", first)
+		}
+		pw.Close()
 	}
 }

@@ -12,7 +12,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"log/slog"
@@ -64,8 +66,11 @@ const (
 	// maxFallbackConns caps concurrent connections proxied to the
 	// fallback web server so a probe flood cannot exhaust its sockets.
 	maxFallbackConns = 2048
-	// maxUDPTargetsPerStream caps distinct destinations per UDP association.
+	// maxUDPTargetsPerStream caps the destinations one UDP association
+	// remembers; when full, idle (udpTargetIdle) or least recently used
+	// destinations are forgotten to make room.
 	maxUDPTargetsPerStream = 256
+	udpTargetIdle          = 60 * time.Second
 	// shutdownGrace bounds how long shutdown waits for live sessions.
 	shutdownGrace = 30 * time.Second
 )
@@ -145,6 +150,11 @@ func main() {
 	if quicEnabled && cfg.Server.Transport == "ws" {
 		log.Error("QUIC and transport=ws are mutually exclusive")
 		os.Exit(1)
+	}
+
+	if cfg.Server.Transport == "ws" && cfg.Server.WSPath == config.LegacyWSPath {
+		log.Warn("ws_path is the default " + config.LegacyWSPath + ", which every Phantom server shares and a prober can look for; " +
+			"set a random ws_path (e.g. \"/" + randomHex(8) + "\") here and the same path in your clients")
 	}
 
 	allowPrivateTargets = cfg.Server.AllowPrivateTargets
@@ -356,4 +366,11 @@ func tryAcquire(sem chan struct{}) bool {
 func isTimeout(err error) bool {
 	var ne net.Error
 	return errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
+}
+
+// randomHex returns n random bytes, hex-encoded.
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }

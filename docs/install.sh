@@ -349,6 +349,7 @@ generate_config() {
 
     FALLBACK_H2="127.0.0.1:8081"
     [ "${NGINX_H2:-true}" = true ] || FALLBACK_H2=""
+    WS_PATH=$(random_ws_path)
     install -m 640 -o root -g "$PHANTOM_USER" /dev/null "$CONFIG_DIR/config.json"
     cat > "$CONFIG_DIR/config.json" <<EOF
 {
@@ -359,6 +360,7 @@ generate_config() {
     "key_file": "$KEY_FILE",
     "fallback_addr": "127.0.0.1:8080",
     "fallback_h2_addr": "$FALLBACK_H2",
+    "ws_path": "$WS_PATH",
     "dns_over_tls": ["9.9.9.9", "149.112.112.112"],
     "dns_tls_name": "dns.quad9.net"
   }
@@ -644,6 +646,9 @@ print_info() {
         echo "    $CERT_PIN"
     fi
     echo "  Mode    : TCP + QUIC dual stack (port 443)"
+    echo "  WS path : $WS_PATH"
+    echo -e "${YELLOW}            (only used if you switch to transport \"ws\", e.g. behind a CDN;${NC}"
+    echo -e "${YELLOW}             clients must then use exactly this path)${NC}"
     echo ""
     echo -e "${GREEN}  Phantom URI — TCP (recommended):${NC}"
     echo "  $PHANTOM_URI"
@@ -687,6 +692,16 @@ require_installed() {
 
 # Generate a UUID-format password using the same fallback chain as the
 # fresh install path, so existing and new entries are visually consistent.
+# A random WebSocket path: the old fixed default (/api/v1/stream) was the
+# same on every server, so a prober could simply try it.
+random_ws_path() {
+    if command -v openssl &>/dev/null; then
+        echo "/$(openssl rand -hex 8)"
+    else
+        echo "/$(tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-16)"
+    fi
+}
+
 new_password() {
     if [ -r /proc/sys/kernel/random/uuid ]; then
         cat /proc/sys/kernel/random/uuid
@@ -848,6 +863,11 @@ show_users() {
         printf "  [%d] %s   (hash: %s)\n" "$i" "$pw" "$hash_prefix"
         i=$((i + 1))
     done
+    local ws_path
+    ws_path=$(grep -oP '"ws_path"\s*:\s*"\K[^"]+' "$CONFIG_DIR/config.json" 2>/dev/null || true)
+    if [ -n "$ws_path" ]; then
+        echo "  WS path: $ws_path   (only for transport \"ws\"; clients use the same path)"
+    fi
 
     echo ""
     prompt "Enter a user number to view its URI + QR code (or Enter to skip):"
@@ -990,9 +1010,9 @@ migrate_config() {
     fi
     local h2=""
     [ "${NGINX_H2:-true}" = true ] && h2="127.0.0.1:8081"
-    python3 - "$CONFIG_DIR/config.json" "$TLS_DIR" "${le_domain:-}" "$h2" <<'PYEOF'
+    python3 - "$CONFIG_DIR/config.json" "$TLS_DIR" "${le_domain:-}" "$h2" "$(random_ws_path)" <<'PYEOF'
 import json, sys
-path, tls_dir, le_domain, h2 = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+path, tls_dir, le_domain, h2, ws_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 with open(path) as f:
     cfg = json.load(f)
 srv = cfg.setdefault("server", {})
@@ -1000,6 +1020,10 @@ if le_domain:
     srv["cert_file"] = tls_dir + "/cert.pem"
     srv["key_file"] = tls_dir + "/key.pem"
 srv["fallback_h2_addr"] = h2
+# A server already in WebSocket mode keeps its path (its clients use it);
+# phantom-server warns if that is still the old shared default.
+if not srv.get("ws_path") and srv.get("transport") != "ws":
+    srv["ws_path"] = ws_path
 if not srv.get("dns_over_tls"):
     srv["dns_over_tls"] = ["9.9.9.9", "149.112.112.112"]
     srv["dns_tls_name"] = "dns.quad9.net"

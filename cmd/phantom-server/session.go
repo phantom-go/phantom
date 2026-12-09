@@ -11,6 +11,7 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"sync"
@@ -28,6 +29,7 @@ import (
 func handleSession(conn net.Conn, authenticator auth.Authenticator, limiter *auth.RateLimiter, m *metrics.Metrics) {
 	defer conn.Close()
 
+	start := time.Now()
 	remoteAddr := conn.RemoteAddr()
 
 	if limiter.IsBanned(remoteAddr) {
@@ -55,11 +57,27 @@ func handleSession(conn net.Conn, authenticator auth.Authenticator, limiter *aut
 	}
 	defer release()
 
-	rconn := transport.NewRewindConn(conn)
-	rconn.SetDeadline(time.Now().Add(handshakeTimeout))
+	// 1. TLS handshake, bounded by handshakeTimeout.
+	alpn, err := completeHandshake(conn)
+	if err != nil {
+		return
+	}
 
-	header, err := protocol.ParseHeader(rconn)
-	alpn := negotiatedALPN(conn) // handshake has completed (or failed) by now
+	// 2. The first byte. A silent peer is closed probeIdleTimeout after
+	//    accept — exactly when nginx's client_header_timeout would close it
+	//    (v2.0.0 waited handshakeTimeout + probeIdleTimeout = 70 s).
+	rconn := transport.NewRewindConn(conn)
+	rconn.SetDeadline(start.Add(probeIdleTimeout))
+	var first [1]byte
+	if _, err := io.ReadFull(rconn, first[:]); err != nil {
+		return
+	}
+
+	// 3. The rest of the header, bounded by handshakeTimeout from the first
+	//    byte. ParseHeader stops at the first byte that cannot belong to a
+	//    header, so anything else reaches the website without delay.
+	rconn.SetDeadline(time.Now().Add(handshakeTimeout))
+	header, err := protocol.ParseHeader(io.MultiReader(bytes.NewReader(first[:]), rconn))
 	if err == nil {
 		rconn.SetDeadline(time.Time{})
 		if !authenticator.Verify(header.PasswordHash) {
@@ -81,25 +99,12 @@ func handleSession(conn net.Conn, authenticator auth.Authenticator, limiter *aut
 		return
 	}
 
-	// Not a direct Trojan header. Decide between smux and fallback from the
-	// first byte already captured by the rewind buffer. A silent connection
-	// gets a bounded probeIdleTimeout to produce its first byte.
-	if len(rconn.Recorded()) == 0 {
-		if !isTimeout(err) {
-			return // TLS handshake failure or immediate EOF
-		}
-		rconn.SetDeadline(time.Now().Add(probeIdleTimeout))
-		var one [1]byte
-		if _, err := io.ReadFull(rconn, one[:]); err != nil {
-			return
-		}
-	}
-	first := rconn.Recorded()[0]
+	// Not a header: smux (phantom-client) or a visitor for the website.
 	rconn.Rewind()
 	rconn.SetDeadline(time.Time{})
 	release()
 
-	session, err := transport.AcceptMuxSessionVersion(rconn, first)
+	session, err := transport.AcceptMuxSessionVersion(rconn, first[0])
 	if err != nil {
 		doFallback(rconn, remoteAddr, alpn)
 		return
@@ -195,6 +200,10 @@ func dispatchConn(conn net.Conn, header *protocol.Header, m *metrics.Metrics) {
 		handleUDPRelay(conn, stats)
 		return
 	}
+	if kind := clientMuxKind(header); kind != "" {
+		warnClientMux(kind)
+		return
+	}
 	if header.Request.Command != protocol.CmdConnect {
 		log.Debug("unsupported command", "cmd", header.Request.Command, "user", user)
 		return
@@ -213,4 +222,39 @@ func dispatchConn(conn net.Conn, header *protocol.Header, m *metrics.Metrics) {
 	sent, recv := relay.Pipe(conn, remote, relay.DefaultIdleTimeout)
 	stats.Sent.Add(uint64(sent))
 	stats.Received.Add(uint64(recv))
+}
+
+// clientMuxKind recognises the multiplexing schemes of third-party clients,
+// which are not supported yet. Without this they failed with an obscure DNS
+// error for the pseudo-destination.
+func clientMuxKind(h *protocol.Header) string {
+	switch {
+	case h.Request.Command == cmdTrojanGoMux || h.Request.Address.Host == "MUX_CONN":
+		return "trojan-go mux"
+	case h.Request.Address.Host == "sp.mux.sing-box.arpa":
+		return "sing-box/mihomo multiplex"
+	case h.Request.Address.Host == "v1.mux.cool":
+		return "Xray mux"
+	}
+	return ""
+}
+
+// cmdTrojanGoMux is trojan-go's "mux" command.
+const cmdTrojanGoMux = 0x7f
+
+var (
+	muxWarnMu   sync.Mutex
+	muxWarnLast = map[string]time.Time{}
+)
+
+// warnClientMux logs (at most every 10 minutes per kind) how to fix a client
+// that has multiplexing enabled.
+func warnClientMux(kind string) {
+	muxWarnMu.Lock()
+	defer muxWarnMu.Unlock()
+	if t, ok := muxWarnLast[kind]; ok && time.Since(t) < 10*time.Minute {
+		return
+	}
+	muxWarnLast[kind] = time.Now()
+	log.Warn("a client has multiplexing enabled, which this server does not support yet; turn mux/multiplex off in the client", "kind", kind)
 }

@@ -22,6 +22,106 @@ import (
 	"github.com/phantom-go/phantom/internal/relay"
 )
 
+// udpTarget is one destination of a UDP association.
+type udpTarget struct {
+	dst  netip.AddrPort   // resolved, SSRF-checked address
+	name protocol.Address // the name the client used (reported back)
+	last time.Time        // last datagram in either direction; guarded by mu
+}
+
+// udpTargets remembers the destinations of one association. When it is full
+// the destinations idle for udpTargetIdle are forgotten, or failing that the
+// least recently used one. (v2.0.0 never forgot a destination, so a
+// long-lived association — BitTorrent DHT, games, P2P — silently stopped
+// working after 256 distinct peers.)
+type udpTargets struct {
+	mu       sync.Mutex
+	byName   map[string]*udpTarget         // client-supplied "host:port"
+	byAddr   map[netip.AddrPort]*udpTarget // inbound filter
+	capacity int
+}
+
+func newUDPTargets(capacity int) *udpTargets {
+	return &udpTargets{
+		byName:   make(map[string]*udpTarget),
+		byAddr:   make(map[netip.AddrPort]*udpTarget),
+		capacity: capacity,
+	}
+}
+
+// lookup returns the destination for key and marks it used.
+func (u *udpTargets) lookup(key string, now time.Time) (netip.AddrPort, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	t, ok := u.byName[key]
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	t.last = now
+	return t.dst, true
+}
+
+// add records a new destination, making room first if needed.
+func (u *udpTargets) add(key string, dst netip.AddrPort, name protocol.Address, now time.Time) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.byName) >= u.capacity {
+		u.evictLocked(now)
+	}
+	t := &udpTarget{dst: dst, name: name, last: now}
+	u.byName[key] = t
+	u.byAddr[dst] = t
+}
+
+// inbound reports the name to use for a datagram from src, if src is a
+// destination the client has sent to, and marks it used.
+func (u *udpTargets) inbound(src netip.AddrPort, now time.Time) (protocol.Address, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	t, ok := u.byAddr[src]
+	if !ok {
+		return protocol.Address{}, false
+	}
+	t.last = now
+	return t.name, true
+}
+
+func (u *udpTargets) evictLocked(now time.Time) {
+	for k, t := range u.byName {
+		if now.Sub(t.last) > udpTargetIdle {
+			u.removeLocked(k, t)
+		}
+	}
+	if len(u.byName) < u.capacity {
+		return
+	}
+	var oldestKey string
+	var oldest *udpTarget
+	for k, t := range u.byName {
+		if oldest == nil || t.last.Before(oldest.last) {
+			oldestKey, oldest = k, t
+		}
+	}
+	if oldest != nil {
+		u.removeLocked(oldestKey, oldest)
+	}
+}
+
+func (u *udpTargets) removeLocked(key string, t *udpTarget) {
+	delete(u.byName, key)
+	if u.byAddr[t.dst] != t {
+		return
+	}
+	delete(u.byAddr, t.dst)
+	// Another name may resolve to the same address: keep accepting replies.
+	for _, o := range u.byName {
+		if o.dst == t.dst {
+			u.byAddr[t.dst] = o
+			return
+		}
+	}
+}
+
 // handleUDPRelay serves one UDP association (CMD 0x03).
 //
 // Since 2.0 an association uses ONE unconnected UDP socket for all its
@@ -42,15 +142,7 @@ func handleUDPRelay(stream net.Conn, stats *metrics.UserStats) {
 	}
 	defer sock.Close()
 
-	var (
-		mu sync.Mutex
-		// destination as the client named it -> resolved, SSRF-checked address
-		resolved = make(map[string]netip.AddrPort)
-		// addresses we have sent to (inbound filter) -> name to report back
-		// (the domain the client used, so replies match what it expects)
-		peers   = make(map[netip.AddrPort]protocol.Address)
-		writeMu sync.Mutex
-	)
+	targets := newUDPTargets(maxUDPTargetsPerStream)
 
 	// Inbound: target -> client.
 	go func() {
@@ -63,16 +155,11 @@ func handleUDPRelay(stream net.Conn, stats *metrics.UserStats) {
 				return
 			}
 			from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
-			mu.Lock()
-			name, ok := peers[from]
-			mu.Unlock()
+			name, ok := targets.inbound(from, time.Now())
 			if !ok || n > protocol.MaxUDPPayloadLength {
 				continue // unsolicited or oversized: drop
 			}
-			writeMu.Lock()
-			err = protocol.WriteUDPPacket(stream, name.Host, name.Port, buf[:n])
-			writeMu.Unlock()
-			if err != nil {
+			if err := protocol.WriteUDPPacket(stream, name.Host, name.Port, buf[:n]); err != nil {
 				stream.Close()
 				return
 			}
@@ -89,25 +176,16 @@ func handleUDPRelay(stream net.Conn, stats *metrics.UserStats) {
 			return
 		}
 		key := pkt.Address.String()
+		now := time.Now()
 
-		mu.Lock()
-		dst, ok := resolved[key]
-		n := len(resolved)
-		mu.Unlock()
+		dst, ok := targets.lookup(key, now)
 		if !ok {
-			if n >= maxUDPTargetsPerStream {
-				log.Debug("udp destination limit reached; dropping datagram", "limit", maxUDPTargetsPerStream)
-				continue
-			}
 			dst, err = safeResolveUDP(key, allowPrivateTargets)
 			if err != nil {
 				log.Debug("blocked or unresolvable udp target", "err", err)
 				continue
 			}
-			mu.Lock()
-			resolved[key] = dst
-			peers[dst] = pkt.Address
-			mu.Unlock()
+			targets.add(key, dst, pkt.Address, now)
 		}
 
 		if _, err := sock.WriteToUDPAddrPort(pkt.Payload, dst); err != nil {
