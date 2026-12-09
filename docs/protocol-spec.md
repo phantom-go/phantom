@@ -1,8 +1,8 @@
 # Phantom Protocol Specification
 
-**Version**: 0.3 (Phantom 2.0)
+**Version**: 0.4 (Phantom 3.0)
 **Status**: Draft
-**Last Updated**: 2026-11-22
+**Last Updated**: 2026-12-09
 
 ---
 
@@ -45,29 +45,34 @@ phantom://mypassword@1.2.3.4:443?type=tcp&security=tls&allowInsecure=1
 ## Transport Layers
 
 A native Phantom client carries every proxied connection as a **stream** inside
-one long-lived session. This is what distinguishes `phantom://` from the
-`trojan://` compatibility mode (one TLS connection per proxied connection).
+one long-lived, authenticated session. This is what distinguishes `phantom://`
+from the `trojan://` compatibility mode (one TLS connection per proxied
+connection).
 
 | `type` | Session | One proxied connection = |
 |:---|:---|:---|
-| `tcp` | TLS over TCP, carrying an smux session | one smux stream |
-| `ws` | TLS → HTTP/1.1 WebSocket upgrade on `path`; binary messages carry the smux byte stream | one smux stream |
+| `tcp` | TLS over TCP: [Session Header](#session-header), then an smux session | one smux stream |
+| `ws` | TLS → HTTP/1.1 WebSocket upgrade on `path`; binary messages carry the Session Header and the smux byte stream | one smux stream |
 | `quic` | QUIC v1 (TLS 1.3) carrying HTTP/3 | one HTTP/3 `CONNECT` request stream |
 
 **TLS.** TLS 1.2+ (QUIC: 1.3). No Phantom-specific value may appear in the
 handshake. For `tcp`, clients send a mainstream browser ClientHello (uTLS)
 with that browser's own ALPN list (`h2`, `http/1.1`); for `ws`, the same
 ClientHello with ALPN `http/1.1` only (what browsers offer for WebSockets);
-for `quic`, ALPN `h3`. Servers advertise `h2`, `http/1.1` on TCP and `h3`
-on QUIC. The negotiated ALPN carries no meaning for the Phantom protocol.
+for `quic`, ALPN `h3`. Servers advertise `http/1.1` on the TCP listener (see
+[Anti-Probe Behavior](#anti-probe-behavior)), `h2`, `http/1.1` in WebSocket
+mode (where a real HTTP server answers visitors) and `h3` on QUIC. The
+negotiated ALPN carries no meaning for the Phantom protocol.
 
-**smux (`tcp`, `ws`).** The session uses the
-[smux](https://github.com/xtaci/smux) framing, **protocol version 2**
-(per-stream flow control). Recommended settings: 1 MiB per-stream window,
+**Session (`tcp`, `ws`).** The client first sends the
+[Session Header](#session-header) — the password check — and then runs an
+[smux](https://github.com/xtaci/smux) session, **protocol version 2**
+(per-stream flow control). Clients should send the Session Header together
+with the first smux frame. Recommended settings: 1 MiB per-stream window,
 4 MiB session buffer, keep-alive every 10 s with a 30 s timeout. The server
-identifies a session by the first byte of the TLS stream: `0x02` (smux v2) or
-`0x01` (smux v1, accepted for robustness). Anything else is parsed as a bare
-Request Header (Trojan compatibility).
+takes the smux version from the first frame (`0x02`; `0x01` is accepted for
+trojan-go compatibility). Nothing is served before the Session Header has
+been verified: there is no unauthenticated session.
 
 **QUIC (`quic`).** No smux layer: QUIC already multiplexes, and the
 connection is a regular HTTP/3 connection (RFC 9114) — both sides open their
@@ -79,27 +84,54 @@ control streams as usual. Each proxied connection is one HTTP/3 request:
 proxy-authorization   = Bearer <56-char lowercase hex SHA-224(password)>
 ```
 
-The server answers `200` and the request stream then carries the Phantom
-request header and payload inside HTTP/3 DATA frames, exactly as on an smux
-stream. Clients may send DATA immediately after the request headers, without
-waiting for the response. Any other request — including a `CONNECT` with a
-missing or wrong `proxy-authorization` — is served by the fallback website
-(and a wrong password counts towards the source's ban). `proxy-authorization`
-is a hop-by-hop field and must never be forwarded to the fallback.
+The server answers `200` and the request stream then carries a
+[Stream Request](#stream-request) and payload inside HTTP/3 DATA frames,
+exactly as an smux stream does. Clients may send DATA immediately after the
+request headers, without waiting for the response. Any other request —
+including a `CONNECT` with a missing or wrong `proxy-authorization` — is
+served by the fallback website (and a wrong password counts towards the
+source's ban). `proxy-authorization` is a hop-by-hop field and must never be
+forwarded to the fallback.
 
-**Per stream**, the client first writes the [Request Header](#tcp-request-header),
-then relays payload in both directions. A client may send the header and the
+**Per stream**, the client first writes a [Stream Request](#stream-request),
+then relays payload in both directions. A client may send the request and the
 first payload bytes in one write. Closing the write side (smux FIN / QUIC
-stream FIN) signals end of data in that direction.
+stream FIN) signals end of data in that direction. An empty or malformed
+stream is simply closed.
 
 ---
 
 ## Wire Format
 
-### TCP Request Header
+### Session Header
 
-The first bytes of every stream (or, in Trojan compatibility mode, of the TLS
-connection). The hash is the lowercase hex encoding of SHA-224(password).
+The first bytes of a `tcp`/`ws` connection. The hash is the lowercase hex
+encoding of SHA-224(password); the address is a placeholder that servers
+ignore (clients send the domain `MUX_CONN`, port 0).
+
+```
+[56 bytes SHA224(password) hex] CRLF
+[CMD 0x7F] [ATYP 0x03] [0x08] "MUX_CONN" [0x00 0x00] CRLF
+[smux session...]
+```
+
+This is the layout of trojan-go's "mux" request, so trojan-go-compatible
+clients with mux enabled are served by the same code (with smux version 1).
+
+### Stream Request
+
+The first bytes of every stream of a session (smux stream or HTTP/3 `CONNECT`
+stream). The session is already authenticated, so there is no password.
+
+```
+[CMD 1 byte] [ATYP 1 byte] [DST.ADDR] [DST.PORT 2 bytes]
+[Payload...]
+```
+
+### Trojan Request Header (compatibility)
+
+A `trojan://` client sends this once, as the first bytes of the TLS
+connection, which then carries a single proxied connection:
 
 ```
 [56 bytes SHA224(password) hex] CRLF
@@ -107,12 +139,18 @@ connection). The hash is the lowercase hex encoding of SHA-224(password).
 [Payload...]
 ```
 
+Servers also accept the multiplexing of common Trojan clients on top of it:
+trojan-go's (`CMD 0x7F`, as the Session Header) and sing-mux (sing-box,
+mihomo: `CONNECT` to `sp.mux.sing-box.arpa:444`, protocols `smux` and
+`h2mux`, with or without padding).
+
 ### CMD Values
 
 | Value | Description |
 |-------|-------------|
 | `0x01` | `CONNECT` — TCP tunnel relay |
 | `0x03` | `UDP ASSOCIATE` — UDP packet tunneling |
+| `0x7F` | `MUX` — open a multiplexed session (Session Header only) |
 
 ### ATYP Values
 
@@ -124,7 +162,7 @@ connection). The hash is the lowercase hex encoding of SHA-224(password).
 
 ### UDP Packet Format
 
-For `UDP ASSOCIATE` the header's address is ignored (clients send
+For `UDP ASSOCIATE` the request's address is ignored (clients send
 `0.0.0.0:0`); every datagram that follows on the same stream, in either
 direction, is framed as:
 
@@ -159,14 +197,18 @@ subsequent raw bytes are replayed transparently to a preconfigured fallback back
 (e.g., a legitimate web server) to mitigate active-probing detection.
 
 A connection that completes TLS but sends nothing is closed 60 seconds after it
-was accepted, the same as nginx's default `client_header_timeout`. Inside an established
-session, streams carrying malformed data or a wrong password count towards the
-source's ban; a stream closed without sending any data does not (clients
-should open a stream only once they have a request to send).
+was accepted, the same as nginx's default `client_header_timeout`. Before the
+password has been verified nothing but the website is reachable: in
+particular no smux session exists, so smux frames from a prober are treated
+like any other unexpected bytes.
 
-The fallback is chosen by the negotiated ALPN: `h2` connections go to an
-HTTP/2 backend, others to HTTP/1.1, and HTTP/3 requests are reverse-proxied —
-so a prober receives a genuine response in whatever protocol it chose.
+The TCP listener offers only `http/1.1`, like a site without HTTP/2: a real
+HTTP/2 server sends its SETTINGS frame as soon as the handshake completes,
+which a server that must first see whether the client is a proxy client
+cannot do — so offering `h2` would let a silent client tell the difference.
+HTTP/3 requests are reverse-proxied to the website, and in WebSocket mode a
+real HTTP server answers every visitor, so those modes behave like ordinary
+sites in every protocol they offer.
 
 Servers limit unauthenticated connections per source (IPv4 address or IPv6
 /64) as well as globally, so one source cannot exhaust the server.

@@ -25,27 +25,18 @@ import (
 	"github.com/phantom-go/phantom/internal/relay"
 )
 
-// fallbackTargets is swapped atomically on SIGHUP.
-type fallbackTargets struct {
-	http1 string // plain HTTP/1.1 web server (fallback_addr)
-	h2    string // HTTP/2 (prior-knowledge) web server (fallback_h2_addr)
-}
+// fallbackAddr (the website, fallback_addr) is swapped atomically on SIGHUP.
+var fallbackAddr atomic.Pointer[string]
 
-var fallbacks atomic.Pointer[fallbackTargets]
+func setFallbacks(http1 string) { fallbackAddr.Store(&http1) }
 
-func setFallbacks(http1, h2 string) { fallbacks.Store(&fallbackTargets{http1: http1, h2: h2}) }
-
-// fallbackFor picks the backend that speaks the protocol the prober
-// negotiated, so an h2 prober gets a genuine HTTP/2 response.
-func fallbackFor(alpn string) string {
-	t := fallbacks.Load()
-	if t == nil {
-		return ""
+// fallbackFor returns the website backend. (2.0 also had an HTTP/2 backend
+// for "h2" probes; since 3.0 the TCP listener offers only HTTP/1.1.)
+func fallbackFor(string) string {
+	if p := fallbackAddr.Load(); p != nil {
+		return *p
 	}
-	if alpn == "h2" && t.h2 != "" {
-		return t.h2
-	}
-	return t.http1
+	return ""
 }
 
 // completeHandshake finishes the TLS handshake (bounded by handshakeTimeout)

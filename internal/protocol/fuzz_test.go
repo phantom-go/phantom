@@ -45,3 +45,25 @@ func FuzzReadUDPPacket(f *testing.F) {
 		}
 	})
 }
+
+func FuzzParseRequest(f *testing.F) {
+	for _, host := range []string{"example.com", "1.2.3.4", "2001:db8::1"} {
+		a, _ := ResolveAddress(host, 443)
+		b, _ := AppendRequest(nil, &Request{Command: CmdConnect, Address: a})
+		f.Add(b)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		req, err := ParseRequest(bytes.NewReader(data))
+		if err != nil {
+			return
+		}
+		b, err := AppendRequest(nil, req)
+		if err != nil {
+			return
+		}
+		req2, err := ParseRequest(bytes.NewReader(b))
+		if err != nil || *req2 != *req {
+			t.Fatalf("round trip mismatch: %+v vs %+v (%v)", req, req2, err)
+		}
+	})
+}
