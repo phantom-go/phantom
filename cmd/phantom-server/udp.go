@@ -12,7 +12,6 @@ package main
 
 import (
 	"bufio"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -123,27 +122,7 @@ func (u *udpTargets) removeLocked(key string, t *udpTarget) {
 	}
 }
 
-// udpCodec frames the datagrams of one association on its stream.
-type udpCodec interface {
-	// read returns the next datagram from the client; payload may alias buf
-	// (MaxUDPPayloadLength bytes) and is valid until the next call.
-	read(r *bufio.Reader, buf []byte) (dst protocol.Address, payload []byte, err error)
-	// write sends a datagram received from src to the client.
-	write(w io.Writer, src protocol.Address, payload []byte) error
-}
-
-// trojanUDP is the Trojan framing: ATYP|ADDR|PORT|LEN|CRLF|PAYLOAD.
-type trojanUDP struct{}
-
-func (trojanUDP) read(r *bufio.Reader, buf []byte) (protocol.Address, []byte, error) {
-	return protocol.ReadUDPPacketInto(r, buf)
-}
-
-func (trojanUDP) write(w io.Writer, src protocol.Address, payload []byte) error {
-	return protocol.WriteUDPPacket(w, src.Host, src.Port, payload)
-}
-
-// handleUDPRelay serves one UDP association.
+// handleUDPRelay serves one UDP association (CMD 0x03).
 //
 // Since 2.0 an association uses ONE unconnected UDP socket for all its
 // destinations (previously one connected socket + goroutine per destination,
@@ -155,21 +134,18 @@ func (trojanUDP) write(w io.Writer, src protocol.Address, payload []byte) error 
 //     only from address:port pairs the client has sent to, so the socket is
 //     never an open inbound port;
 //   - one fd and one reader goroutine per association instead of up to 256.
-//
-// It returns only after its reader goroutine has stopped writing to stream.
-func handleUDPRelay(stream net.Conn, stats *metrics.UserStats, codec udpCodec) {
+func handleUDPRelay(stream net.Conn, stats *metrics.UserStats) {
 	sock, err := net.ListenUDP("udp", nil) // dual-stack, ephemeral port
 	if err != nil {
 		log.Debug("udp listen", "err", err)
 		return
 	}
+	defer sock.Close()
 
 	targets := newUDPTargets(maxUDPTargetsPerStream)
 
 	// Inbound: target -> client.
-	inboundDone := make(chan struct{})
 	go func() {
-		defer close(inboundDone)
 		bp := relay.GetBuffer()
 		defer relay.PutBuffer(bp)
 		buf := *bp
@@ -183,29 +159,23 @@ func handleUDPRelay(stream net.Conn, stats *metrics.UserStats, codec udpCodec) {
 			if !ok || n > protocol.MaxUDPPayloadLength {
 				continue // unsolicited or oversized: drop
 			}
-			if err := codec.write(stream, name, buf[:n]); err != nil {
+			if err := protocol.WriteUDPPacket(stream, name.Host, name.Port, buf[:n]); err != nil {
 				stream.Close()
 				return
 			}
 			stats.Received.Add(uint64(n))
 		}
 	}()
-	defer func() {
-		sock.Close()
-		stream.SetWriteDeadline(time.Now()) // unblock a pending write
-		<-inboundDone
-	}()
 
 	// Outbound: client -> targets.
 	br := bufio.NewReaderSize(stream, 16<<10)
-	payloadBuf := make([]byte, protocol.MaxUDPPayloadLength)
 	for {
 		stream.SetReadDeadline(time.Now().Add(relay.DefaultIdleTimeout))
-		addr, payload, err := codec.read(br, payloadBuf)
+		pkt, err := protocol.ReadUDPPacket(br)
 		if err != nil {
 			return
 		}
-		key := addr.String()
+		key := pkt.Address.String()
 		now := time.Now()
 
 		dst, ok := targets.lookup(key, now)
@@ -215,13 +185,13 @@ func handleUDPRelay(stream net.Conn, stats *metrics.UserStats, codec udpCodec) {
 				log.Debug("blocked or unresolvable udp target", "err", err)
 				continue
 			}
-			targets.add(key, dst, addr, now)
+			targets.add(key, dst, pkt.Address, now)
 		}
 
-		if _, err := sock.WriteToUDPAddrPort(payload, dst); err != nil {
+		if _, err := sock.WriteToUDPAddrPort(pkt.Payload, dst); err != nil {
 			log.Debug("udp send", "err", err)
 			continue
 		}
-		stats.Sent.Add(uint64(len(payload)))
+		stats.Sent.Add(uint64(len(pkt.Payload)))
 	}
 }

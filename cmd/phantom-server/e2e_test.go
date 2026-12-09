@@ -10,8 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xtaci/smux"
-
 	"github.com/phantom-go/phantom/internal/auth"
 	"github.com/phantom-go/phantom/internal/logger"
 	"github.com/phantom-go/phantom/internal/metrics"
@@ -78,9 +76,10 @@ func startServer(t *testing.T, maxFailures int) *harness {
 	_, h.echoPort = echoServer(t, "tcp", "127.0.0.1:0", nil)
 	_, h.echo6 = echoServer(t, "tcp6", "[::1]:0", nil)
 	fbLn, _ := echoServer(t, "tcp", "127.0.0.1:0", []byte("FALLBACK"))
-	setFallbacks(fbLn.Addr().String())
+	fbH2, _ := echoServer(t, "tcp", "127.0.0.1:0", []byte("FALLBACK-H2"))
+	setFallbacks(fbLn.Addr().String(), fbH2.Addr().String())
 
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: tcpNextProtos})
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2", "http/1.1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,37 +100,6 @@ func header(pw, host string, port uint16) []byte {
 	var b bytes.Buffer
 	protocol.WriteHeader(&b, &protocol.Header{PasswordHash: protocol.HashPassword(pw), Request: protocol.Request{Command: protocol.CmdConnect, Address: addr}})
 	return b.Bytes()
-}
-
-// request encodes a stream request (protocol 0.4).
-func request(host string, port uint16) []byte {
-	addr, _ := protocol.ResolveAddress(host, port)
-	b, _ := protocol.AppendRequest(nil, &protocol.Request{Command: protocol.CmdConnect, Address: addr})
-	return b
-}
-
-// sessionHeader opens a multiplexed session (protocol 0.4).
-func sessionHeader(pw string) []byte {
-	b, _ := protocol.AppendHeader(nil, &protocol.Header{PasswordHash: protocol.HashPassword(pw), Request: protocol.Request{Command: protocol.CmdMux, Address: protocol.MuxAddress}})
-	return b
-}
-
-// phantomSession dials an authenticated smux session like phantom-client.
-func phantomSession(t testing.TB, addr string, cfg *tls.Config, pw string, version int) *smux.Session {
-	t.Helper()
-	c, err := tls.Dial("tcp", addr, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.Write(sessionHeader(pw)); err != nil {
-		t.Fatal(err)
-	}
-	sess, err := transport.NewMuxSessionVersion(c, version)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { sess.Close() })
-	return sess
 }
 
 func roundTrip(t *testing.T, c io.ReadWriter, msg string) string {
@@ -180,7 +148,15 @@ func TestE2ESmuxV1AndV2(t *testing.T) {
 	h := newHarness(t)
 	for _, v := range []int{1, 2} {
 		t.Run("v"+strconv.Itoa(v), func(t *testing.T) {
-			sess := phantomSession(t, h.addr, h.tlsCli, testPassword, v)
+			c, err := tls.Dial("tcp", h.addr, h.tlsCli)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess, err := transport.NewMuxSessionVersion(c, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
 			var wg sync.WaitGroup
 			for i := 0; i < 8; i++ {
 				wg.Add(1)
@@ -192,7 +168,7 @@ func TestE2ESmuxV1AndV2(t *testing.T) {
 						return
 					}
 					defer st.Close()
-					st.Write(request("127.0.0.1", h.echoPort))
+					st.Write(header(testPassword, "127.0.0.1", h.echoPort))
 					msg := "stream-" + strconv.Itoa(i)
 					if got := roundTrip(t, st, msg); got != msg {
 						t.Errorf("got %q", got)

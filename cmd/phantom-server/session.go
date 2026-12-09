@@ -17,8 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xtaci/smux"
-
 	"github.com/phantom-go/phantom/internal/auth"
 	"github.com/phantom-go/phantom/internal/metrics"
 	"github.com/phantom-go/phantom/internal/protocol"
@@ -26,15 +24,8 @@ import (
 	"github.com/phantom-go/phantom/internal/transport"
 )
 
-// handleSession serves one TLS (or WebSocket) connection.
-//
-// Every connection must start with a header carrying a valid password hash;
-// anything else is replayed to the fallback website. Nothing — not even a
-// multiplexed session — exists before the password has been checked. (Up to
-// v2.0.x a phantom-client session was an smux session that authenticated
-// per stream, so anyone could open one: a prober could tell the server
-// apart from a web server with one smux frame, and one address could hold
-// unlimited sessions open.)
+// handleSession serves one TLS (or WebSocket) connection: a bare Trojan
+// header, an smux session, or — for anything else — the fallback website.
 func handleSession(conn net.Conn, authenticator auth.Authenticator, limiter *auth.RateLimiter, m *metrics.Metrics) {
 	defer conn.Close()
 
@@ -73,7 +64,8 @@ func handleSession(conn net.Conn, authenticator auth.Authenticator, limiter *aut
 	}
 
 	// 2. The first byte. A silent peer is closed probeIdleTimeout after
-	//    accept — exactly when nginx's client_header_timeout would close it.
+	//    accept — exactly when nginx's client_header_timeout would close it
+	//    (v2.0.0 waited handshakeTimeout + probeIdleTimeout = 70 s).
 	rconn := transport.NewRewindConn(conn)
 	rconn.SetDeadline(start.Add(probeIdleTimeout))
 	var first [1]byte
@@ -86,181 +78,169 @@ func handleSession(conn net.Conn, authenticator auth.Authenticator, limiter *aut
 	//    header, so anything else reaches the website without delay.
 	rconn.SetDeadline(time.Now().Add(handshakeTimeout))
 	header, err := protocol.ParseHeader(io.MultiReader(bytes.NewReader(first[:]), rconn))
-	if err != nil || !authenticator.Verify(header.PasswordHash) {
-		if err == nil {
-			limiter.RecordFailure(remoteAddr) // well-formed, wrong password
-		}
-		rconn.Rewind()
+	if err == nil {
 		rconn.SetDeadline(time.Time{})
+		if !authenticator.Verify(header.PasswordHash) {
+			limiter.RecordFailure(remoteAddr)
+			rconn.Rewind()
+			release()
+			doFallback(rconn, remoteAddr, alpn)
+			return
+		}
+		limiter.RecordSuccess(remoteAddr)
+		rconn.Commit()
 		release()
-		doFallback(rconn, remoteAddr, alpn)
+		// A bare header on the TLS stream (no smux) is a Trojan client;
+		// phantom-client always multiplexes.
+		trojanSeen.Do(func() {
+			log.Info("a client connected in trojan:// compatibility mode. " + trojanNotice)
+		})
+		dispatchConn(rconn, header, m)
 		return
 	}
-	limiter.RecordSuccess(remoteAddr)
-	rconn.Commit()
+
+	// Not a header: smux (phantom-client) or a visitor for the website.
+	rconn.Rewind()
 	rconn.SetDeadline(time.Time{})
 	release()
 
-	serveAuthenticated(rconn, header, m)
-}
-
-// user is the authenticated identity of a session or stream.
-type user struct {
-	stats *metrics.UserStats
-	tag   string // first 8 hex digits of the password hash, for logs
-}
-
-func newUser(hash string, m *metrics.Metrics) *user {
-	return &user{stats: m.GetOrCreate(hash), tag: hash[:8]}
-}
-
-// serveAuthenticated serves a connection whose header carried a valid
-// password: a multiplexed session (phantom-client, trojan-go mux,
-// sing-box/mihomo multiplex) or a single Trojan request.
-func serveAuthenticated(conn net.Conn, h *protocol.Header, m *metrics.Metrics) {
-	u := newUser(h.PasswordHash, m)
-	req := &h.Request
-	switch {
-	case req.Command == protocol.CmdMux ||
-		(req.Command == protocol.CmdConnect && req.Address.Host == protocol.MuxAddress.Host):
-		serveMuxSession(conn, u)
-	case req.Command == protocol.CmdConnect && req.Address.Host == singMuxDomain:
-		noteTrojanClient()
-		serveSingMux(conn, u)
-	default:
-		noteTrojanClient()
-		dispatch(conn, req, u)
-	}
-}
-
-// noteTrojanClient logs, once per run, that trojan:// compatibility is in use.
-func noteTrojanClient() {
-	trojanSeen.Do(func() {
-		log.Info("a client connected in trojan:// compatibility mode. " + trojanNotice)
-	})
-}
-
-// peekedConn replays bytes already read from Conn before reading on.
-type peekedConn struct {
-	net.Conn
-	r io.Reader
-}
-
-func (c *peekedConn) Read(b []byte) (int, error) { return c.r.Read(b) }
-
-// serveMuxSession runs an smux session on an authenticated connection.
-// The smux version is announced by the first frame: 2 (phantom-client) or
-// 1 (trojan-go and compatible clients).
-func serveMuxSession(conn net.Conn, u *user) {
-	conn.SetReadDeadline(time.Now().Add(probeIdleTimeout))
-	var v [1]byte
-	if _, err := io.ReadFull(conn, v[:]); err != nil {
-		return
-	}
-	conn.SetReadDeadline(time.Time{})
-	if v[0] == 1 {
-		noteTrojanClient()
-	}
-	sess, err := transport.AcceptMuxSessionVersion(&peekedConn{Conn: conn, r: io.MultiReader(bytes.NewReader(v[:]), conn)}, v[0])
+	session, err := transport.AcceptMuxSessionVersion(rconn, first[0])
 	if err != nil {
-		log.Debug("not an smux session", "user", u.tag, "err", err)
+		doFallback(rconn, remoteAddr, alpn)
 		return
 	}
-	defer sess.Close()
-	serveSmuxStreams(sess, u, handleStream)
+	defer session.Close()
+
+	streams := make(chan net.Conn)
+	go func() {
+		defer close(streams)
+		for {
+			st, err := session.AcceptStream()
+			if err != nil {
+				return
+			}
+			select {
+			case streams <- st:
+			case <-session.CloseChan():
+				st.Close()
+				return
+			}
+		}
+	}()
+	serveStreams(streams, func() bool { return limiter.IsBanned(remoteAddr) }, authenticator, limiter, m, alpn)
 }
 
-// serveSmuxStreams runs handle for every stream of sess, with at most
-// maxPendingPerSession streams still sending their request at once.
-func serveSmuxStreams(sess *smux.Session, u *user, handle func(net.Conn, *user, func())) {
+// serveStreams runs handleConn for each stream of one smux session, with at
+// most maxPendingPerSession streams in the unauthenticated phase at once. If
+// the peer gets banned mid-session the whole session is dropped.
+func serveStreams(streams <-chan net.Conn, banned func() bool, authenticator auth.Authenticator, limiter *auth.RateLimiter, m *metrics.Metrics, alpn string) {
 	sem := make(chan struct{}, maxPendingPerSession)
-	for {
-		st, err := sess.AcceptStream()
-		if err != nil {
-			return
-		}
-		select {
-		case sem <- struct{}{}:
-		case <-sess.CloseChan():
+	for st := range streams {
+		if banned() {
 			st.Close()
 			return
 		}
-		go handle(st, u, func() { <-sem })
+		sem <- struct{}{}
+		go handleConn(st, authenticator, limiter, m, alpn, func() { <-sem })
 	}
 }
 
-// handleStream serves one stream of an authenticated session (smux stream
-// or HTTP/3 CONNECT stream): a stream request, then payload.
-func handleStream(st net.Conn, u *user, release func()) {
-	defer st.Close()
+// handleConn serves one stream inside an authenticated-transport session
+// (smux stream or HTTP/3 CONNECT stream).
+func handleConn(conn net.Conn, authenticator auth.Authenticator, limiter *auth.RateLimiter, m *metrics.Metrics, alpn string, release func()) {
+	defer conn.Close()
 	var once sync.Once
 	done := func() { once.Do(release) }
 	defer done()
 
-	st.SetReadDeadline(time.Now().Add(handshakeTimeout))
-	req, err := protocol.ParseRequest(st)
+	remoteAddr := conn.RemoteAddr()
+
+	if limiter.IsBanned(remoteAddr) {
+		return
+	}
+
+	rconn := transport.NewRewindConn(conn)
+	rconn.SetDeadline(time.Now().Add(handshakeTimeout))
+
+	header, err := protocol.ParseHeader(rconn)
+	if err != nil || !authenticator.Verify(header.PasswordHash) {
+		done()
+		if err != nil && len(rconn.Recorded()) == 0 {
+			// The peer opened a stream and closed it (or let it idle)
+			// without sending a single byte. That is not a login attempt
+			// — v1.x counted it as one, so 20 local SOCKS port checks
+			// could get a legitimate user banned for 5 minutes.
+			return
+		}
+		// Malformed or wrong-password data inside a tunnel: no innocent
+		// prober can produce this, so it counts towards the ban.
+		limiter.RecordFailure(remoteAddr)
+		if alpn == "h3" {
+			return // HTTP/3 streams already passed outer auth; just close
+		}
+		rconn.Rewind()
+		rconn.SetDeadline(time.Time{})
+		doFallback(rconn, remoteAddr, alpn)
+		return
+	}
+
+	limiter.RecordSuccess(remoteAddr)
+	rconn.Commit()
+	rconn.SetDeadline(time.Time{})
 	done()
-	if err != nil {
-		return // empty or malformed stream: the session is authenticated, just close it
-	}
-	st.SetReadDeadline(time.Time{})
-	dispatch(st, req, u)
+	dispatchConn(rconn, header, m)
 }
 
-// dispatch carries out one request: a TCP relay or a UDP association.
-func dispatch(conn net.Conn, req *protocol.Request, u *user) {
-	switch req.Command {
-	case protocol.CmdUDP:
-		log.Debug("udp relay", "user", u.tag)
-		handleUDPRelay(conn, u.stats, trojanUDP{})
-	case protocol.CmdConnect:
-		if kind := clientMuxKind(req); kind != "" {
-			warnClientMux(kind)
-			return
-		}
-		remote, err := dialTarget(req.Address.String(), u)
-		if err != nil {
-			return
-		}
-		defer remote.Close()
-		relayTo(conn, remote, u)
-	default:
-		log.Debug("unsupported command", "cmd", req.Command, "user", u.tag)
-	}
-}
+func dispatchConn(conn net.Conn, header *protocol.Header, m *metrics.Metrics) {
+	stats := m.GetOrCreate(header.PasswordHash)
+	user := header.PasswordHash[:8]
 
-// dialTarget connects to a relay target through the SSRF guard.
-func dialTarget(target string, u *user) (net.Conn, error) {
-	log.Debug("relay", "target", target, "user", u.tag)
+	if header.Request.Command == protocol.CmdUDP {
+		log.Debug("udp relay", "user", user)
+		handleUDPRelay(conn, stats)
+		return
+	}
+	if kind := clientMuxKind(header); kind != "" {
+		warnClientMux(kind)
+		return
+	}
+	if header.Request.Command != protocol.CmdConnect {
+		log.Debug("unsupported command", "cmd", header.Request.Command, "user", user)
+		return
+	}
+
+	target := header.Request.Address.String()
+	log.Debug("relay", "target", target, "user", user)
+
 	remote, err := safeDialTCP(target, allowPrivateTargets, 10*time.Second)
 	if err != nil {
-		log.Debug("blocked or failed relay target", "err", err, "user", u.tag)
+		log.Debug("blocked or failed relay target", "err", err, "user", user)
+		return
 	}
-	return remote, err
-}
+	defer remote.Close()
 
-// relayTo pipes conn <-> remote and accounts the traffic to u.
-func relayTo(conn, remote net.Conn, u *user) {
 	sent, recv := relay.Pipe(conn, remote, relay.DefaultIdleTimeout)
-	u.stats.Sent.Add(uint64(sent))
-	u.stats.Received.Add(uint64(recv))
+	stats.Sent.Add(uint64(sent))
+	stats.Received.Add(uint64(recv))
 }
 
-// clientMuxKind recognises multiplexing requests that cannot be served
-// here: Xray's Mux.Cool, and any multiplexing request nested inside a
-// session. Without this they failed with an obscure DNS error for the
-// pseudo-destination.
-func clientMuxKind(req *protocol.Request) string {
-	switch req.Address.Host {
-	case "v1.mux.cool":
-		return "Xray mux (Mux.Cool)"
-	case singMuxDomain:
-		return "sing-box/mihomo multiplex inside a session"
-	case protocol.MuxAddress.Host:
-		return "mux inside a session"
+// clientMuxKind recognises the multiplexing schemes of third-party clients,
+// which are not supported yet. Without this they failed with an obscure DNS
+// error for the pseudo-destination.
+func clientMuxKind(h *protocol.Header) string {
+	switch {
+	case h.Request.Command == cmdTrojanGoMux || h.Request.Address.Host == "MUX_CONN":
+		return "trojan-go mux"
+	case h.Request.Address.Host == "sp.mux.sing-box.arpa":
+		return "sing-box/mihomo multiplex"
+	case h.Request.Address.Host == "v1.mux.cool":
+		return "Xray mux"
 	}
 	return ""
 }
+
+// cmdTrojanGoMux is trojan-go's "mux" command.
+const cmdTrojanGoMux = 0x7f
 
 var (
 	muxWarnMu   sync.Mutex
@@ -268,7 +248,7 @@ var (
 )
 
 // warnClientMux logs (at most every 10 minutes per kind) how to fix a client
-// whose multiplexing scheme is not supported.
+// that has multiplexing enabled.
 func warnClientMux(kind string) {
 	muxWarnMu.Lock()
 	defer muxWarnMu.Unlock()
@@ -276,6 +256,5 @@ func warnClientMux(kind string) {
 		return
 	}
 	muxWarnLast[kind] = time.Now()
-	log.Warn("a client uses a multiplexing scheme this server does not support; turn mux off in the client "+
-		"or use sing-box/mihomo multiplex (smux or h2mux)", "kind", kind)
+	log.Warn("a client has multiplexing enabled, which this server does not support yet; turn mux/multiplex off in the client", "kind", kind)
 }

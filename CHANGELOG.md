@@ -4,54 +4,6 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [3.0.0] - 2026-12-09
-
-Closes the last pre-authentication gap of the native protocol and makes
-`trojan://` apps much faster when their multiplexing is on. Every change has
-regression tests; Trojan multiplexing was also tested against the real
-sing-mux client library (smux and h2mux, with and without padding, TCP and
-both UDP modes).
-
-### Breaking
-- **Protocol 0.4: phantom-client and phantom-server must both be 3.0.** A
-  native session now starts with a session header carrying the password
-  (`CMD 0x7F`), and each stream carries only its request (command +
-  address). QUIC streams likewise carry only the request. `trojan://` apps
-  are not affected.
-- The TCP listener offers ALPN `http/1.1` only (see below). A `trojan://` app
-  configured to offer *only* `h2` must add `http/1.1`.
-- `fallback_h2_addr` is no longer used (and is removed from the config on
-  upgrade); the installer's nginx no longer runs an HTTP/2 backend.
-
-### Security & anti-probing
-- **No session without a password.** Up to 2.0.x a phantom-client session was
-  an smux session that authenticated per stream, so anyone could open one:
-  one smux frame (8 bytes) kept a connection open in silence where a web
-  server answers "400 Bad Request", and one address could hold any number of
-  such sessions (150–190 KiB each in our measurement, so 10,000 of them take
-  1.5–1.9 GB).
-  Now everything before a valid password goes to the website.
-- **No HTTP/2 on the TCP listener.** A real HTTP/2 server sends its SETTINGS
-  frame as soon as the handshake completes; a proxy server must first see
-  whether the client is one of its own, so a client that negotiated `h2` and
-  stayed silent could tell the two apart. With HTTP/1.1 neither speaks first,
-  exactly like nginx. (WebSocket mode keeps HTTP/2: there a real HTTP server
-  answers visitors. QUIC is unchanged.)
-
-### Added
-- **Multiplexing for `trojan://` apps.** sing-box and mihomo (Clash Meta)
-  "multiplex" with `smux` or `h2mux` (the sing-box default), with or without
-  padding, including UDP; and trojan-go-style mux. A new connection no longer
-  needs its own TCP and TLS handshakes: over an emulated 100 ms path the first
-  response arrives after 102 ms instead of 306 ms. Xray's mux and `yamux` are
-  refused with a log message saying how to fix the app.
-
-### Changed
-- UDP datagrams from the client are read into a per-association buffer
-  instead of a new allocation each.
-- A UDP association now waits for its reader to stop before returning, so
-  nothing is written to a stream after it has been handed back.
-
 ## [2.0.1] - 2026-12-09
 
 Security and bug-fix release. Every fix was reproduced against v2.0.0 first;

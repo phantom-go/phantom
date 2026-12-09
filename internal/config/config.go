@@ -61,6 +61,13 @@ type ServerConfig struct {
 	// is deliberately used to reach a trusted private network.
 	AllowPrivateTargets bool `json:"allow_private_targets"`
 
+	// FallbackH2Addr is where connections that negotiated ALPN "h2" are
+	// sent when they are not Phantom clients (an HTTP/2-speaking web server,
+	// e.g. nginx `listen 127.0.0.1:8081 http2;`). The server advertises
+	// h2 like any modern HTTPS site; without an h2 fallback an h2 prober
+	// would receive an HTTP/1.1 error instead. Empty = use fallback_addr.
+	FallbackH2Addr string `json:"fallback_h2_addr,omitempty"`
+
 	// DNSOverTLS lists DNS-over-TLS resolvers (IP or IP:port, default port
 	// 853) used to resolve relay targets. Empty = the system resolver,
 	// which sends every user's lookups in plaintext to the VPS provider.

@@ -15,10 +15,6 @@ import (
 const (
 	CmdConnect = 0x01
 	CmdUDP     = 0x03
-	// CmdMux opens a multiplexed session on the connection (Phantom 0.4;
-	// the same value and layout as trojan-go's "mux"). The header's address
-	// is a placeholder (MuxAddress) and is ignored.
-	CmdMux = 0x7f
 
 	AtypIPv4   = 0x01
 	AtypDomain = 0x03
@@ -147,57 +143,6 @@ func validPrefixByte(i int, b byte) bool {
 	}
 }
 
-// MuxAddress is the placeholder address sent with CmdMux.
-var MuxAddress = Address{Type: AtypDomain, Host: "MUX_CONN", Port: 0}
-
-// ParseRequest reads a stream request: CMD | ATYP | DST.ADDR | DST.PORT.
-//
-// Every stream of an authenticated session (smux stream or HTTP/3 CONNECT
-// stream) starts with one; the password was already checked for the
-// session, so it is not repeated per stream.
-func ParseRequest(r io.Reader) (*Request, error) {
-	sp := scratchPool.Get().(*scratch)
-	defer scratchPool.Put(sp)
-	if _, err := io.ReadFull(r, sp[:1]); err != nil {
-		return nil, err
-	}
-	req := &Request{Command: sp[0]}
-	addr, err := readAddressScratch(r, sp)
-	if err != nil {
-		return nil, err
-	}
-	req.Address = addr
-	return req, nil
-}
-
-// AppendRequest appends the wire encoding of a stream request to buf.
-func AppendRequest(buf []byte, req *Request) ([]byte, error) {
-	buf = append(buf, req.Command)
-	return appendAddress(buf, req.Address)
-}
-
-// WriteRequest writes a stream request in one Write.
-func WriteRequest(w io.Writer, req *Request) error {
-	sp := scratchPool.Get().(*scratch)
-	defer scratchPool.Put(sp)
-	buf, err := AppendRequest(sp[:0], req)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(buf)
-	return err
-}
-
-// ReadAddress reads ATYP | DST.ADDR | DST.PORT (the SOCKS5 address layout).
-func ReadAddress(r io.Reader) (Address, error) {
-	sp := scratchPool.Get().(*scratch)
-	defer scratchPool.Put(sp)
-	return readAddressScratch(r, sp)
-}
-
-// AppendAddress appends ATYP | DST.ADDR | DST.PORT to buf.
-func AppendAddress(buf []byte, addr Address) ([]byte, error) { return appendAddress(buf, addr) }
-
 // scratch is a reusable read buffer large enough for any address
 // (1 + 1 + 255 + 2) or the fixed header prefix. Pooling it keeps the
 // per-handshake reads off the heap (stack arrays escape through io.Reader).
@@ -255,54 +200,38 @@ const MaxUDPPayloadLength = 9000
 // the payload, which no real Trojan client does — so UDP (DNS, QUIC, games)
 // through trojan:// compatibility mode never worked.
 func ReadUDPPacket(r io.Reader) (*UDPPacket, error) {
-	addr, payload, err := readUDPPacket(r, nil)
-	if err != nil {
-		return nil, err
-	}
-	return &UDPPacket{Address: addr, Payload: payload}, nil
-}
-
-// ReadUDPPacketInto is ReadUDPPacket reading the payload into buf (which
-// must hold MaxUDPPayloadLength bytes) instead of a new allocation. The
-// returned payload aliases buf and is valid until the next call.
-func ReadUDPPacketInto(r io.Reader, buf []byte) (Address, []byte, error) {
-	return readUDPPacket(r, buf)
-}
-
-func readUDPPacket(r io.Reader, buf []byte) (Address, []byte, error) {
 	sp := scratchPool.Get().(*scratch)
 	defer scratchPool.Put(sp)
 
 	addr, err := readAddressScratch(r, sp)
 	if err != nil {
-		return Address{}, nil, err
+		return nil, err
 	}
 
 	// Length + CRLF in one read.
 	lc := sp[:4]
 	if _, err := io.ReadFull(r, lc); err != nil {
-		return Address{}, nil, err
+		return nil, err
 	}
 	if lc[2] != '\r' || lc[3] != '\n' {
-		return Address{}, nil, errInvalidCRLF
+		return nil, errInvalidCRLF
 	}
-	length := int(binary.BigEndian.Uint16(lc[:2]))
+	length := binary.BigEndian.Uint16(lc[:2])
 
 	// Reject implausibly large payloads (see MaxUDPPayloadLength).
 	if length > MaxUDPPayloadLength {
-		return Address{}, nil, fmt.Errorf("udp packet length too large: %d (max %d)", length, MaxUDPPayloadLength)
+		return nil, fmt.Errorf("udp packet length too large: %d (max %d)", length, MaxUDPPayloadLength)
 	}
 
-	var payload []byte
-	if buf != nil {
-		payload = buf[:length]
-	} else {
-		payload = make([]byte, length)
-	}
+	payload := make([]byte, length)
 	if _, err := io.ReadFull(r, payload); err != nil {
-		return Address{}, nil, err
+		return nil, err
 	}
-	return addr, payload, nil
+
+	return &UDPPacket{
+		Address: addr,
+		Payload: payload,
+	}, nil
 }
 
 // udpBufPool recycles encode buffers for WriteUDPPacket. Sized for the

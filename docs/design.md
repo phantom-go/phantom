@@ -25,14 +25,14 @@ independent protocol identity.
 
 ### Session Lifecycle & Multiplexing
 
-- **TCP Mode**: The client authenticates the TLS connection once (a session header with the password hash), then multiplexes logical streams over it using smux (MuxSession); each stream starts with a short request (command + address). This eliminates the TCP and TLS handshakes for individual connections, and nothing — not even an smux session — is served before the password is checked.
+- **TCP Mode**: The client multiplexes multiple logical streams over a single underlying TLS connection using smux (MuxSession). This eliminates TCP 3-way handshake overhead for individual connections.
 - **QUIC Mode**: QUIC carries standard HTTP/3. Each proxied connection is one HTTP/3 `CONNECT` request stream authenticated with `Proxy-Authorization`, so there is no TCP head-of-line blocking, and to active probers the server is an ordinary HTTP/3 website. (0-RTT is deliberately not used: early data is replayable.)
 
 ## Layers
 
 ### Protocol Layer (<code>internal/protocol</code>)
 
-- Parses and writes the Phantom wire format (session header, stream request) and the Trojan format it builds on.
+- Parses and writes Trojan wire format.
 - Handles TCP CONNECT and UDP ASSOCIATE commands.
 - Completely decoupled from auth and transport layers to allow independent testing.
 

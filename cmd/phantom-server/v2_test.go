@@ -25,53 +25,60 @@ import (
 )
 
 // v1.3.1 bug: streams opened and closed without a byte counted as failed
-// logins. Since 3.0 streams carry no password at all; empty or malformed
-// streams just close and never affect the session or the ban counter.
+// logins; 20 of them banned the user.
 func TestV2EmptyStreamsDoNotBan(t *testing.T) {
 	h := startServer(t, 20)
-	sess := phantomSession(t, h.addr, h.tlsCli, testPassword, 2)
+	c, err := tls.Dial("tcp", h.addr, h.tlsCli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, _ := transport.NewMuxSession(c)
+	defer sess.Close()
 	for i := 0; i < 40; i++ {
 		st, err := sess.OpenStream()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if i%2 == 1 {
-			st.Write([]byte{0xee, 0xee}) // malformed request
-		}
 		st.Close()
 	}
 	time.Sleep(300 * time.Millisecond)
-	if h.lim.IsBanned(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}) {
-		t.Fatal("empty/malformed streams got the user banned")
+	if h.lim.IsBanned(c.RemoteAddr()) {
+		t.Fatal("empty streams got the user banned")
 	}
 	st, err := sess.OpenStream()
 	if err != nil {
 		t.Fatal(err)
 	}
 	st.SetDeadline(time.Now().Add(3 * time.Second))
-	st.Write(append(request("127.0.0.1", h.echoPort), "ok"...))
+	st.Write(append(header(testPassword, "127.0.0.1", h.echoPort), "ok"...))
 	buf := make([]byte, 2)
 	if _, err := io.ReadFull(st, buf); err != nil || string(buf) != "ok" {
 		t.Fatalf("legitimate request failed after empty streams: %q %v", buf, err)
 	}
 }
 
-// Wrong passwords still count — now at the session header.
+// Wrong passwords inside a tunnel still count.
 func TestV2WrongPasswordStreamsStillBan(t *testing.T) {
 	h := startServer(t, 20)
+	c, err := tls.Dial("tcp", h.addr, h.tlsCli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, _ := transport.NewMuxSession(c)
+	defer sess.Close()
 	for i := 0; i < 20; i++ {
-		c, err := tls.Dial("tcp", h.addr, h.tlsCli)
+		st, err := sess.OpenStream()
 		if err != nil {
 			break
 		}
-		c.Write(sessionHeader("wrong"))
-		c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		c.Read(make([]byte, 1))
-		c.Close()
+		st.Write(header("wrong", "127.0.0.1", h.echoPort))
+		st.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		st.Read(make([]byte, 1))
+		st.Close()
 	}
 	time.Sleep(200 * time.Millisecond)
-	if !h.lim.IsBanned(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}) {
-		t.Fatal("password guessing was not banned")
+	if !h.lim.IsBanned(c.RemoteAddr()) {
+		t.Fatal("password guessing inside a tunnel was not banned")
 	}
 }
 
@@ -117,9 +124,7 @@ func TestV2PerSourceHandshakeLimit(t *testing.T) {
 	}
 }
 
-// Active probing: no Phantom-specific ALPN. Since 3.0 the TCP listener
-// offers only HTTP/1.1 (like a site without HTTP/2), so the server never
-// owes a silent client an HTTP/2 SETTINGS frame.
+// Active probing: no Phantom-specific ALPN; h2 probers reach an h2 backend.
 func TestV2ALPNProbes(t *testing.T) {
 	h := startServer(t, 1000)
 	if c, err := tls.Dial("tcp", h.addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"phantom"}}); err == nil {
@@ -130,16 +135,14 @@ func TestV2ALPNProbes(t *testing.T) {
 		protos []string
 		want   string
 	}{
-		{[]string{"h2", "http/1.1"}, "FALLBACK"},
+		{[]string{"h2"}, "FALLBACK-H2"},
+		{[]string{"h2", "http/1.1"}, "FALLBACK-H2"},
 		{[]string{"http/1.1"}, "FALLBACK"},
 		{nil, "FALLBACK"},
 	} {
 		c, err := tls.Dial("tcp", h.addr, &tls.Config{InsecureSkipVerify: true, NextProtos: tc.protos})
 		if err != nil {
 			t.Fatalf("%v: handshake failed: %v", tc.protos, err)
-		}
-		if p := c.ConnectionState().NegotiatedProtocol; p == "h2" {
-			t.Fatalf("%v: negotiated h2", tc.protos)
 		}
 		c.SetDeadline(time.Now().Add(3 * time.Second))
 		c.Write([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + strings.Repeat("x", 64)))
@@ -278,7 +281,7 @@ func startH3(t *testing.T) *h3Harness {
 		io.WriteString(w, "real website")
 	}))
 	t.Cleanup(web.Close)
-	setFallbacks(strings.TrimPrefix(web.URL, "http://"))
+	setFallbacks(strings.TrimPrefix(web.URL, "http://"), "")
 
 	cert, _ := tls.LoadX509KeyPair("../../server.crt", "../../server.key")
 	ql, err := transport.ListenQUIC("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
@@ -323,7 +326,7 @@ func TestV2HTTP3PhantomStreams(t *testing.T) {
 			defer st.Close()
 			st.SetDeadline(time.Now().Add(5 * time.Second))
 			msg := fmt.Sprintf("h3-stream-%d-%s", i, strings.Repeat("z", 40000))
-			st.Write(append(request("127.0.0.1", h.echoPort), msg...))
+			st.Write(append(header(testPassword, "127.0.0.1", h.echoPort), msg...))
 			got := make([]byte, len(msg))
 			if _, err := io.ReadFull(st, got); err != nil || !bytes.Equal(got, []byte(msg)) {
 				t.Errorf("stream %d: %v", i, err)
@@ -371,7 +374,7 @@ func TestV2FallbackStripsCredentialsAndXFF(t *testing.T) {
 		got <- http.Header{"Host": {r.Host}}
 	}))
 	defer web.Close()
-	setFallbacks(strings.TrimPrefix(web.URL, "http://"))
+	setFallbacks(strings.TrimPrefix(web.URL, "http://"), "")
 	req := httptest.NewRequest(http.MethodGet, "https://site.example/", nil)
 	req.Header.Set("Proxy-Authorization", "Bearer secret-hash")
 	req.Header.Set("Connection", "Proxy-Authorization")

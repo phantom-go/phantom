@@ -58,8 +58,8 @@ const (
 	// maxPendingHandshakes caps concurrent not-yet-authenticated
 	// connections process-wide; maxPendingPerSource caps them per source
 	// IP (IPv6: per /64) so one source cannot occupy every global slot;
-	// maxPendingPerSession caps the streams of ONE multiplexed session that
-	// are still sending their stream request.
+	// maxPendingPerSession caps unauthenticated streams inside ONE smux
+	// session.
 	maxPendingHandshakes = 4096
 	maxPendingPerSource  = 64
 	maxPendingPerSession = 64
@@ -75,14 +75,6 @@ const (
 	shutdownGrace = 30 * time.Second
 )
 
-// tcpNextProtos is the ALPN list of the TCP listener: HTTP/1.1 only, like
-// a site without HTTP/2. A real HTTP/2 server sends its SETTINGS frame as
-// soon as the handshake completes; a Phantom (or any Trojan-style) server
-// must first see whether the client is a proxy client, so an "h2" client
-// that stays silent could tell the two apart. With HTTP/1.1 the server
-// speaks first in neither case — exactly like nginx.
-var tcpNextProtos = []string{"http/1.1"}
-
 // Variables (not constants) so tests can shorten them.
 var (
 	handshakeTimeout = handshakeTimeoutDefault
@@ -96,7 +88,7 @@ var (
 )
 
 // trojanNotice is logged at startup and on the first trojan:// connection.
-const trojanNotice = "trojan:// compatibility is temporary and has fewer features; " +
+const trojanNotice = "trojan:// compatibility is temporary and provides basic proxying only; " +
 	"it may be removed in a future release. Use phantom:// for full performance and security."
 
 var trojanSeen sync.Once
@@ -169,7 +161,7 @@ func main() {
 	if allowPrivateTargets {
 		log.Warn("SSRF guard disabled (allow_private_targets=true): clients may reach loopback/private/metadata addresses")
 	}
-	setFallbacks(cfg.Server.FallbackAddr)
+	setFallbacks(cfg.Server.FallbackAddr, cfg.Server.FallbackH2Addr)
 
 	if targetResolver, err = newResolver(&cfg.Server); err != nil {
 		log.Error("dns", "err", err)
@@ -185,9 +177,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Advertise exactly what an ordinary modern HTTPS site does. phantom-
+	// client sends the browser ALPN list, so no Phantom-specific value is
+	// needed — and offering one let any prober confirm a Phantom server.
 	tlsCfg := &tls.Config{
 		GetCertificate: certs.get,
-		NextProtos:     tcpNextProtos,
+		NextProtos:     []string{"h2", "http/1.1"},
 		MinVersion:     tls.VersionTLS12,
 	}
 
@@ -215,9 +210,6 @@ func main() {
 		serveQUIC(ql, &wg, h)
 
 	case cfg.Server.Transport == "ws":
-		// In WebSocket mode visitors are served by Go's own HTTP server,
-		// which speaks HTTP/2 genuinely (it sends its SETTINGS at once).
-		tlsCfg.NextProtos = []string{"h2", "http/1.1"}
 		ln, err := tls.Listen("tcp", cfg.Server.Listen, tlsCfg)
 		if err != nil {
 			log.Error("listen", "err", err)
@@ -305,7 +297,7 @@ func handleSignals(configPath string, cfg *config.Config, certs *certStore, auth
 		if newCfg.Server.Listen != cfg.Server.Listen {
 			log.Warn("listen address change requires restart", "current", cfg.Server.Listen, "ignored", newCfg.Server.Listen)
 		}
-		setFallbacks(newCfg.Server.FallbackAddr)
+		setFallbacks(newCfg.Server.FallbackAddr, newCfg.Server.FallbackH2Addr)
 		authenticator.Reload(newCfg.Server.Passwords)
 		if err := certs.load(newCfg.Server.CertFile, newCfg.Server.KeyFile); err != nil {
 			log.Error("reload cert failed; keeping previous certificate", "err", err)
