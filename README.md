@@ -26,14 +26,13 @@ lines of Go) that you can actually audit.
 - **True stream multiplexing with per-stream flow control** — one TLS session
   carries every connection, so while it is open a new request costs no
   handshake; and a stalled download never freezes your other tabs.
-- **Zero-waste hot path** — handshake and UDP frames go out in a single write
-  with zero heap allocations; relay buffers are pooled and grow only for bulk
-  transfers, cutting the memory of an idle proxied connection by two thirds.
+- **Zero-waste hot path** — headers and UDP frames go out in a single write
+  with no heap allocation; relay buffers are pooled and grow only for bulk
+  transfers.
 - **Adaptive session pool** — opened on demand, grown only under load, and
   closed after 5 idle minutes: no around-the-clock heartbeat.
-- **NAT-friendly UDP** — one socket per association, so every destination
-  sees the same source port (endpoint-independent mapping, which games,
-  WebRTC and P2P hole punching rely on); replies are accepted only from
+- **NAT-friendly UDP** — every destination sees the same source port, as
+  games, WebRTC and P2P hole punching expect; replies are accepted only from
   addresses you have contacted.
 
 ### 🛡 Built for stealth
@@ -81,10 +80,9 @@ lines of Go) that you can actually audit.
 | Concurrent streams (open → 1 KB echo → close, in parallel) | **~24,000 streams/s** |
 | Stream round-trip latency (open → 1 B echo → close) | **~83 µs** |
 
-> AMD Ryzen 7 PRO 6850U, 4-vCPU KVM virtual machine (Proxmox), Go 1.26.6,
-> TLS + smux over loopback (this path is unchanged in 2.0). Results vary with
-> hardware.
-> Reproduce with `go test -run xxx -bench . -benchmem ./internal/benchmark/`
+> Measured on a 4-vCPU virtual machine, TLS + smux over loopback. Results vary
+> with hardware and network. Reproduce with
+> `go test -run xxx -bench . -benchmem ./internal/benchmark/`
 > (needs `server.crt` / `server.key` in the repo root).
 
 **Resource gains** (each pair measured on the same machine with the same
@@ -92,11 +90,10 @@ toolchain):
 
 | Measure | Before | Now |
 |:---|:---|:---|
-| New connection via a `trojan://` app, 100 ms RTT³ | 306 ms (no mux) | **102 ms** (app mux on, v3.0) |
+| New connection via a `trojan://` app, 100 ms RTT² | 306 ms (no mux) | **102 ms** (app mux on, v3.0) |
 | Memory per idle proxied connection¹ | 87.5 KiB (v1.3.1) | **27.9 KiB** (v2.0) |
 | Server cost of an idle, connected client | forever (v1.3.1) | **released after 5 min** (v2.0) |
 | UDP sockets per association | 1 per destination (v1.3.1) | **1** (v2.0) |
-| Relay pump throughput² | 3,438 MB/s (v1.3.1) | 3,410 MB/s (v2.0, within noise) |
 | Handshake header encode | 188 ns · 8 allocs · 5 writes (v1.2) | **41 ns · 0 allocs · 1 write** |
 | Handshake header parse | 490 ns · 12 allocs (v1.2) | **320 ns · 4 allocs** |
 | Memory garbage per relayed connection | 68 KB (v1.2) | **4 KB** |
@@ -104,10 +101,8 @@ toolchain):
 | One stalled stream blocks the session | yes (v1.2) | **no** |
 
 ¹ End-to-end test with client, server and target in one process; the server's
-own share is smaller. ² In-memory micro-benchmark of the relay loop alone, so
-it is not comparable with the network figures above. ³ Time to the first
-response byte of a new proxied connection over an emulated 100 ms path:
-without mux every connection needs its own TCP and TLS handshakes; with
+own share is smaller. ² Time to the first response byte of a new proxied
+connection over an emulated 100 ms path: without mux every connection needs its own TCP and TLS handshakes; with
 sing-box / mihomo multiplex it is one round trip. `phantom://` always works
 this way.
 
@@ -155,14 +150,13 @@ Run it again to manage the server:
 ```
 
 **Upgrading?** Choose `[2]`: it installs the latest release and keeps every
-user, password and certificate, so existing links keep working. From 1.x it
-also moves the service to the unprivileged `phantom` user and enables
-DNS-over-TLS. **From 3.0 phantom-client and phantom-server must both be 3.0**
-(the session is now authenticated before anything else); `trojan://` apps
-are not affected.
-Self-signed servers installed before 2.0 keep their old certificate (named
-"phantom") so that pinned clients keep working; reinstall with `[1]` to get a
-neutral one (clients then need the new fingerprint).
+user, password and certificate, so existing links keep working.
+**phantom-client and phantom-server must both be 3.0** (the session is now
+authenticated before anything else); `trojan://` apps are not affected.
+Upgrades from 1.x also move the service to the unprivileged `phantom` user
+and enable DNS-over-TLS; self-signed servers from before 2.0 keep their old
+certificate so pinned clients keep working (reinstall with `[1]` for a
+neutral one). Details: [Changelog](CHANGELOG.md).
 
 Each password is a separate user with its own traffic metrics. Adding or
 removing one takes effect immediately for new connections, without
