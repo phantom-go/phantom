@@ -124,6 +124,11 @@ this way.
 sing-box default), with or without padding, and trojan-go-style mux. Xray's
 mux and `yamux` are not supported: turn mux off in those apps.
 
+> [!TIP]
+> If your `trojan://` app has a TLS 1.3 option (for example `tls13=true` in
+> Quantumult X), turn it on: every new connection saves one round trip, and
+> the server certificate is sent encrypted instead of in plain text.
+
 ---
 
 ## Install
