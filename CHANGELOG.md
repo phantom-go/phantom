@@ -4,20 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [3.0.0] - 2026-12-09
+## [3.0.0] - 2026-12-11
 
-Closes the last pre-authentication gap of the native protocol and makes
-`trojan://` apps much faster when their multiplexing is on. Every change has
-regression tests; Trojan multiplexing was also tested against the real
-sing-mux client library (smux and h2mux, with and without padding, TCP and
-both UDP modes).
+Closes the last pre-authentication gap of the native protocol, hides the
+TLS handshakes of the websites carried inside the tunnel from rule-based
+"TLS in TLS" detection, and makes `trojan://` apps much faster when their
+multiplexing is on. Every change has regression tests; Trojan multiplexing
+was also tested against the real sing-mux client library (smux and h2mux,
+with and without padding, TCP and both UDP modes).
+
+> 3.0.0 was first published on 2026-12-09 and replaced on 2026-12-11 by this
+> release, which adds stream shaping to protocol 0.4. Builds from 2026-12-09
+> do not work with it: update phantom-server and phantom-client together.
 
 ### Breaking
 - **Protocol 0.4: phantom-client and phantom-server must both be 3.0.** A
   native session now starts with a session header carrying the password
   (`CMD 0x7F`), and each stream carries only its request (command +
-  address). QUIC streams likewise carry only the request. `trojan://` apps
-  are not affected.
+  address). QUIC streams likewise carry only the request. The first three
+  writes in each direction of a TCP stream are framed and padded (stream
+  shaping, below). `trojan://` apps are not affected.
 - The TCP listener offers ALPN `http/1.1` only (see below). A `trojan://` app
   configured to offer *only* `h2` must add `http/1.1`.
 - `fallback_h2_addr` is no longer used (and is removed from the config on
@@ -37,6 +43,38 @@ both UDP modes).
   stayed silent could tell the two apart. With HTTP/1.1 neither speaks first,
   exactly like nginx. (WebSocket mode keeps HTTP/2: there a real HTTP server
   answers visitors. QUIC is unchanged.)
+
+### Traffic analysis
+- **The handshakes inside the tunnel no longer show.** Every website opened
+  through a proxy makes its own TLS handshake inside the tunnel; its sizes
+  and timing (a ~1.8 KB ClientHello, a few-KB answer one round trip later, a
+  small Finished) are what published "TLS in TLS" detectors look for. We
+  rebuilt such a detector in a lab (sites over HTTP/2 and HTTP/1.1, 100 ms
+  round trip, 240 browsing sessions per variant). With the first 3.0.0
+  build it flagged 99.6% of sessions (and 0.2% of ordinary HTTPS
+  connections); 94% of all inner handshakes were individually visible.
+  With this release it flags 2.9% of sessions (other builds of the same
+  measures: 1.2–4.6%) and 0.7% of inner handshakes are visible. Cost: about
+  17% more traffic in the lab (about 27 KB per new connection on average);
+  connection setup time is unchanged, and bulk throughput is unchanged over
+  a 2 ms path (within 4% on loopback). Honest limit: a classifier trained on Phantom's own traffic
+  still recognises it in the lab, as the published research predicts for
+  any multiplexing proxy. The measures:
+  - **Stream shaping** (protocol 0.4): the first three writes in each
+    direction of every TCP stream are padded, so the server's first answer
+    is sized like a web response (8–64 KB) and the client's follow-ups like
+    requests.
+  - **Coalesced writes**: small frames written within 300 µs leave in one
+    TLS record instead of one record each (window updates, which the peer
+    may be waiting for, go out at once); the session header no longer goes
+    out as a record of fixed size, and its placeholder address now has a
+    random length.
+  - **The request waits for the first payload** (up to 100 ms, as Xray does),
+    so a new connection opens with one record. Protocols where the server
+    speaks first (SSH, SMTP) start up to 100 ms later; an app that connects
+    and sends nothing no longer opens a stream at all.
+  - **Full-size TLS records** from the start, like nginx (Go sent ~1.2 KB
+    records for the first 128 KB of every connection).
 
 ### Added
 - **Multiplexing for `trojan://` apps.** sing-box and mihomo (Clash Meta)

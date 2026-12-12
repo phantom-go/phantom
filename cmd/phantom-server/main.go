@@ -186,9 +186,13 @@ func main() {
 	}
 
 	tlsCfg := &tls.Config{
-		GetCertificate: certs.get,
-		NextProtos:     tcpNextProtos,
-		MinVersion:     tls.VersionTLS12,
+		// Full-size records, as nginx sends by default (Go would otherwise
+		// split the first 128 KB of every connection into ~1.2 KB records,
+		// which the website we stand in for does not do).
+		DynamicRecordSizingDisabled: true,
+		GetCertificate:              certs.get,
+		NextProtos:                  tcpNextProtos,
+		MinVersion:                  tls.VersionTLS12,
 	}
 
 	authenticator := auth.NewStaticAuth(cfg.Server.Passwords)

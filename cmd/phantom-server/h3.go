@@ -78,7 +78,7 @@ func (h *h3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	conn := &transport.H3StreamConn{Str: str, Local: h.local, Remote: remote}
 	// Same as an smux stream of an authenticated session: a stream request
 	// (command + address), then payload.
-	handleStream(conn, newUser(hash, h.metrics), func() {})
+	handleStream(conn, newUser(hash, h.metrics), func() {}, true)
 }
 
 func udpAddrFromString(s string) net.Addr {

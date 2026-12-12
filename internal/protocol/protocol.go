@@ -17,7 +17,8 @@ const (
 	CmdUDP     = 0x03
 	// CmdMux opens a multiplexed session on the connection (Phantom 0.4;
 	// the same value and layout as trojan-go's "mux"). The header's address
-	// is a placeholder (MuxAddress) and is ignored.
+	// is a placeholder and is ignored: trojan-go sends MuxAddress,
+	// phantom-client a random domain so the header length varies.
 	CmdMux = 0x7f
 
 	AtypIPv4   = 0x01
@@ -147,7 +148,7 @@ func validPrefixByte(i int, b byte) bool {
 	}
 }
 
-// MuxAddress is the placeholder address sent with CmdMux.
+// MuxAddress is the placeholder address trojan-go sends with CmdMux.
 var MuxAddress = Address{Type: AtypDomain, Host: "MUX_CONN", Port: 0}
 
 // ParseRequest reads a stream request: CMD | ATYP | DST.ADDR | DST.PORT.

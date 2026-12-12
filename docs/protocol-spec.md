@@ -2,7 +2,7 @@
 
 **Version**: 0.4 (Phantom 3.0)
 **Status**: Draft
-**Last Updated**: 2026-12-09
+**Last Updated**: 2026-12-11
 
 ---
 
@@ -62,17 +62,22 @@ ClientHello with ALPN `http/1.1` only (what browsers offer for WebSockets);
 for `quic`, ALPN `h3`. Servers advertise `http/1.1` on the TCP listener (see
 [Anti-Probe Behavior](#anti-probe-behavior)), `h2`, `http/1.1` in WebSocket
 mode (where a real HTTP server answers visitors) and `h3` on QUIC. The
-negotiated ALPN carries no meaning for the Phantom protocol.
+negotiated ALPN carries no meaning for the Phantom protocol. Both sides
+should send full-size TLS records (up to 16 KiB) from the start, as nginx
+does, rather than ramping record sizes up (see
+[Traffic Analysis](#traffic-analysis)).
 
 **Session (`tcp`, `ws`).** The client first sends the
 [Session Header](#session-header) — the password check — and then runs an
 [smux](https://github.com/xtaci/smux) session, **protocol version 2**
 (per-stream flow control). Clients should send the Session Header together
-with the first smux frame. Recommended settings: 1 MiB per-stream window,
-4 MiB session buffer, keep-alive every 10 s with a 30 s timeout. The server
-takes the smux version from the first frame (`0x02`; `0x01` is accepted for
-trojan-go compatibility). Nothing is served before the Session Header has
-been verified: there is no unauthenticated session.
+with the first smux frame, and both sides should coalesce small writes of
+the session (see [Traffic Analysis](#traffic-analysis)). Recommended
+settings: 1 MiB per-stream window, 4 MiB session buffer, keep-alive every
+10 s with a 30 s timeout. The server takes the smux version from the first
+frame (`0x02`; `0x01` is accepted for trojan-go compatibility). Nothing is
+served before the Session Header has been verified: there is no
+unauthenticated session.
 
 **QUIC (`quic`).** No smux layer: QUIC already multiplexes, and the
 connection is a regular HTTP/3 connection (RFC 9114) — both sides open their
@@ -94,10 +99,11 @@ source's ban). `proxy-authorization` is a hop-by-hop field and must never be
 forwarded to the fallback.
 
 **Per stream**, the client first writes a [Stream Request](#stream-request),
-then relays payload in both directions. A client may send the request and the
-first payload bytes in one write. Closing the write side (smux FIN / QUIC
-stream FIN) signals end of data in that direction. An empty or malformed
-stream is simply closed.
+then relays payload in both directions. For `CONNECT` the payload begins
+with [Stream Shaping](#stream-shaping) frames. Clients should send the
+request together with the first payload bytes. Closing the write side
+(smux FIN / QUIC stream FIN) signals end of data in that direction. An empty
+or malformed stream is simply closed.
 
 ---
 
@@ -107,11 +113,12 @@ stream is simply closed.
 
 The first bytes of a `tcp`/`ws` connection. The hash is the lowercase hex
 encoding of SHA-224(password); the address is a placeholder that servers
-ignore (clients send the domain `MUX_CONN`, port 0).
+ignore. Clients send a random domain of random length (Phantom: 8 to 247
+characters from `a-z0-9`) and port 0, so the header has no fixed size.
 
 ```
 [56 bytes SHA224(password) hex] CRLF
-[CMD 0x7F] [ATYP 0x03] [0x08] "MUX_CONN" [0x00 0x00] CRLF
+[CMD 0x7F] [ATYP 0x03] [N] [N bytes placeholder] [0x00 0x00] CRLF
 [smux session...]
 ```
 
@@ -127,6 +134,40 @@ stream). The session is already authenticated, so there is no password.
 [CMD 1 byte] [ATYP 1 byte] [DST.ADDR] [DST.PORT 2 bytes]
 [Payload...]
 ```
+
+### Stream Shaping
+
+The TLS handshake of a website, carried inside the tunnel, has typical
+sizes and timing: a ClientHello of about 1.8 KB, a server flight of a few KB
+one round trip later, then a small Finished. Encryption hides the content
+but not these sizes, and published detectors of proxies are built on them
+("TLS in TLS"). The payload of every `CONNECT` stream therefore starts with
+**three frames in each direction**:
+
+```
+[LEN 2 bytes] [PADLEN 2 bytes] [Data: LEN bytes] [Padding: PADLEN bytes]
+```
+
+Both lengths are big-endian. Padding should be zero bytes and is discarded
+by the receiver without inspection. Each of the sender's first three writes
+becomes one frame (a write larger than 65535 bytes is split, and each piece
+counts as a frame); after the third frame in a direction the stream carries
+raw bytes. A frame may carry no data. A stream that ends inside a frame is
+an error.
+
+How much to pad is the sender's choice; receivers accept any amount. The
+aim is that the start of each stream looks like an ordinary request and
+response. Phantom pads:
+
+| Frame | Client → server | Server → client |
+|:---|:---|:---|
+| 1 | data + 0–1200 bytes (uniform) | padded to 8–64 KB in total (log-uniform), like a web response |
+| 2, 3 | padded to 350–3200 bytes in total (log-uniform), like requests | data + 0–1200 bytes (uniform) |
+
+Shaping applies to `CONNECT` streams of native sessions: smux version 2
+streams and HTTP/3 `CONNECT` streams. It does not apply to `UDP ASSOCIATE`,
+to trojan-go mux (smux version 1), to sing-mux or to plain Trojan
+connections, whose clients do not know it.
 
 ### Trojan Request Header (compatibility)
 
@@ -212,6 +253,33 @@ sites in every protocol they offer.
 
 Servers limit unauthenticated connections per source (IPv4 address or IPv6
 /64) as well as globally, so one source cannot exhaust the server.
+
+---
+
+## Traffic Analysis
+
+Besides [Stream Shaping](#stream-shaping), implementations should avoid
+record sizes that a website would not produce:
+
+- **Coalesce small writes.** A session interleaves many small frames
+  (stream open, request, window updates, inner handshake messages). Written
+  one by one, each becomes a TLS record of its own and its size is visible.
+  Phantom buffers writes for up to 300 µs or 16 KiB and sends them as one
+  record; a large write with nothing buffered goes out directly. Window
+  updates are sent at once: the peer may be waiting for them.
+- **Send the first payload with the request.** A client waits briefly for
+  the application's first bytes (Phantom: up to 100 ms) and sends the stream
+  opening, the request and the first frame together. Protocols in which the
+  server speaks first (SSH, SMTP) therefore start up to 100 ms later.
+- **Full-size records.** Go's TLS stack sends about 1.2 KB records for the
+  first 128 KB of a connection; nginx sends 16 KB records from the start.
+  Phantom disables Go's dynamic record sizing on both sides.
+
+These measures defeat fixed rules that look for an inner handshake, at the
+cost of extra traffic at the start of each stream. They do not defeat a
+classifier trained on traffic of this protocol: multiplexing and padding
+can blur the signs of TLS in TLS but not remove them, and smux control
+frames have record sizes of their own.
 
 ---
 

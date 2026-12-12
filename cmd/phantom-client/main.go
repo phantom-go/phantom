@@ -20,6 +20,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"sync"
@@ -73,7 +74,6 @@ func main() {
 		log.Warn("config file is readable by other users and contains the password; run: chmod 600 " + *configPath)
 	}
 	passwordHash = protocol.HashPassword(cfg.Client.Password)
-	sessionHeader = buildSessionHeader(passwordHash)
 	if !cfg.Client.VerifyEnabled() && cfg.Client.PinnedCertSHA256 == "" {
 		log.Warn("verify=false without pinned_cert_sha256: the server is NOT authenticated and the tunnel is open to man-in-the-middle attacks")
 	}
@@ -155,9 +155,11 @@ func dialUTLSOnce(serverAddr string, fingerprint string, verify bool, pin []byte
 	}
 
 	uConfig := &utls.Config{
-		ServerName:            host,
-		InsecureSkipVerify:    !verify,
-		VerifyPeerCertificate: pinVerifier(pin),
+		// Go splits the first 128 KB into ~1.2 KB records; browsers do not.
+		DynamicRecordSizingDisabled: true,
+		ServerName:                  host,
+		InsecureSkipVerify:          !verify,
+		VerifyPeerCertificate:       pinVerifier(pin),
 	}
 
 	var clientHelloID utls.ClientHelloID
@@ -327,9 +329,10 @@ func dialSmuxSession(cfg *config.Config) (pooledSession, error) {
 	}
 
 	// 3. Authenticate the session, then bind the smux multiplexer onto it.
-	//    The session header travels with the first smux frame (one TLS
-	//    record instead of two).
-	sess, err := smux.Client(&headerConn{Conn: conn, header: sessionHeader}, transport.MuxConfig(transport.ClientMuxVersion))
+	//    Writes are coalesced, so the session header, a stream's opening
+	//    frames and its first data leave together instead of as a series of
+	//    small fixed-size TLS records.
+	sess, err := smux.Client(&headerConn{Conn: transport.NewCoalesceConn(conn), header: buildSessionHeader(passwordHash)}, transport.MuxConfig(transport.ClientMuxVersion))
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -338,17 +341,23 @@ func dialSmuxSession(cfg *config.Config) (pooledSession, error) {
 	return &smuxSession{sess: sess, conn: conn}, nil
 }
 
-// sessionHeader opens a multiplexed session (protocol 0.4): the password
-// hash with CmdMux. Every stream then carries only a stream request.
-var sessionHeader []byte
-
+// buildSessionHeader opens a multiplexed session (protocol 0.4): the
+// password hash with CmdMux. The address is a placeholder the server
+// ignores; a random one of random length keeps the session's first record
+// from having a fixed size. Every stream then carries only a stream request.
 func buildSessionHeader(hash string) []byte {
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+	host := make([]byte, 8+rand.IntN(240))
+	for i := range host {
+		host[i] = alphabet[rand.IntN(len(alphabet))]
+	}
 	b, err := protocol.AppendHeader(nil, &protocol.Header{
 		PasswordHash: hash,
-		Request:      protocol.Request{Command: protocol.CmdMux, Address: protocol.MuxAddress},
+		Request: protocol.Request{Command: protocol.CmdMux,
+			Address: protocol.Address{Type: protocol.AtypDomain, Host: string(host)}},
 	})
 	if err != nil {
-		panic(err) // constant input
+		panic(err) // valid by construction
 	}
 	return b
 }
@@ -479,6 +488,32 @@ func handleClientConn(conn net.Conn, pool *sessionPool, cfg *config.Config) {
 	}
 	conn.SetDeadline(time.Time{})
 
+	// Wait briefly for the app's first bytes (normally a TLS ClientHello or
+	// an HTTP request, sent right after the SOCKS reply) so they leave
+	// together with the stream's opening frames, in one TLS record, rather
+	// than behind a small record of their own. Protocols where the server
+	// speaks first (SSH, SMTP) go ahead after firstPayloadWait. An app that
+	// closes without sending anything costs no stream at all.
+	var first []byte
+	var bp *[]byte
+	release := func() {
+		if bp != nil {
+			firstPayloadPool.Put(bp)
+			bp = nil
+		}
+	}
+	defer release()
+	if !req.IsUDP {
+		bp = firstPayloadPool.Get().(*[]byte)
+		conn.SetReadDeadline(time.Now().Add(firstPayloadWait))
+		n, err := conn.Read(*bp)
+		conn.SetReadDeadline(time.Time{})
+		if n == 0 && err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+			return
+		}
+		first = (*bp)[:n]
+	}
+
 	stream, err := pool.OpenStream()
 	if err != nil {
 		log.Error("open stream", "err", err)
@@ -515,8 +550,24 @@ func handleClientConn(conn net.Conn, pool *sessionPool, cfg *config.Config) {
 	}
 
 	log.Debug("relay", "host", req.Host, "port", req.Port)
-	relay.Pipe(conn, stream, relay.DefaultIdleTimeout)
+	// Stream shaping (protocol 0.4): the start of every TCP stream is
+	// padded so the website's TLS handshake inside does not show its sizes.
+	sc := transport.NewShapeConn(stream, true)
+	if len(first) > 0 {
+		if _, err := sc.Write(first); err != nil {
+			log.Debug("write first payload", "err", err)
+			return
+		}
+	}
+	release() // not held for the life of the connection
+	relay.Pipe(conn, sc, relay.DefaultIdleTimeout)
 }
+
+// firstPayloadWait is how long a new connection waits for the app's first
+// bytes before the stream is opened without them (the value Xray uses).
+const firstPayloadWait = 100 * time.Millisecond
+
+var firstPayloadPool = sync.Pool{New: func() any { b := make([]byte, 16<<10); return &b }}
 
 // handleUDP serves one SOCKS5 UDP ASSOCIATE.
 //

@@ -193,8 +193,12 @@ func TestE2ESmuxV1AndV2(t *testing.T) {
 					}
 					defer st.Close()
 					st.Write(request("127.0.0.1", h.echoPort))
+					var rw io.ReadWriter = st
+					if v == 2 { // phantom-client sessions shape their streams
+						rw = transport.NewShapeConn(st, true)
+					}
 					msg := "stream-" + strconv.Itoa(i)
-					if got := roundTrip(t, st, msg); got != msg {
+					if got := roundTrip(t, rw, msg); got != msg {
 						t.Errorf("got %q", got)
 					}
 				}(i)

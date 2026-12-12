@@ -49,9 +49,11 @@ func TestV2EmptyStreamsDoNotBan(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.SetDeadline(time.Now().Add(3 * time.Second))
-	st.Write(append(request("127.0.0.1", h.echoPort), "ok"...))
+	st.Write(request("127.0.0.1", h.echoPort))
+	sc := transport.NewShapeConn(st, true)
+	sc.Write([]byte("ok"))
 	buf := make([]byte, 2)
-	if _, err := io.ReadFull(st, buf); err != nil || string(buf) != "ok" {
+	if _, err := io.ReadFull(sc, buf); err != nil || string(buf) != "ok" {
 		t.Fatalf("legitimate request failed after empty streams: %q %v", buf, err)
 	}
 }
@@ -323,9 +325,11 @@ func TestV2HTTP3PhantomStreams(t *testing.T) {
 			defer st.Close()
 			st.SetDeadline(time.Now().Add(5 * time.Second))
 			msg := fmt.Sprintf("h3-stream-%d-%s", i, strings.Repeat("z", 40000))
-			st.Write(append(request("127.0.0.1", h.echoPort), msg...))
+			st.Write(request("127.0.0.1", h.echoPort))
+			sc := transport.NewShapeConn(st, true)
+			sc.Write([]byte(msg))
 			got := make([]byte, len(msg))
-			if _, err := io.ReadFull(st, got); err != nil || !bytes.Equal(got, []byte(msg)) {
+			if _, err := io.ReadFull(sc, got); err != nil || !bytes.Equal(got, []byte(msg)) {
 				t.Errorf("stream %d: %v", i, err)
 			}
 		}(i)

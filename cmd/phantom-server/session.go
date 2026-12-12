@@ -158,16 +158,20 @@ func serveMuxSession(conn net.Conn, u *user) {
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
-	if v[0] == 1 {
+	// Version 2 is phantom-client, whose streams are shaped; version 1 is a
+	// trojan-go-compatible client, whose streams are not.
+	shaped := v[0] == 2
+	if !shaped {
 		noteTrojanClient()
 	}
-	sess, err := transport.AcceptMuxSessionVersion(&peekedConn{Conn: conn, r: io.MultiReader(bytes.NewReader(v[:]), conn)}, v[0])
+	cc := transport.NewCoalesceConn(conn)
+	sess, err := transport.AcceptMuxSessionVersion(&peekedConn{Conn: cc, r: io.MultiReader(bytes.NewReader(v[:]), conn)}, v[0])
 	if err != nil {
 		log.Debug("not an smux session", "user", u.tag, "err", err)
 		return
 	}
 	defer sess.Close()
-	serveSmuxStreams(sess, u, handleStream)
+	serveSmuxStreams(sess, u, func(st net.Conn, u *user, release func()) { handleStream(st, u, release, shaped) })
 }
 
 // serveSmuxStreams runs handle for every stream of sess, with at most
@@ -190,8 +194,9 @@ func serveSmuxStreams(sess *smux.Session, u *user, handle func(net.Conn, *user, 
 }
 
 // handleStream serves one stream of an authenticated session (smux stream
-// or HTTP/3 CONNECT stream): a stream request, then payload.
-func handleStream(st net.Conn, u *user, release func()) {
+// or HTTP/3 CONNECT stream): a stream request, then payload — shaped for
+// TCP streams of phantom-client sessions (protocol 0.4, "Stream shaping").
+func handleStream(st net.Conn, u *user, release func(), shaped bool) {
 	defer st.Close()
 	var once sync.Once
 	done := func() { once.Do(release) }
@@ -204,6 +209,9 @@ func handleStream(st net.Conn, u *user, release func()) {
 		return // empty or malformed stream: the session is authenticated, just close it
 	}
 	st.SetReadDeadline(time.Time{})
+	if shaped && req.Command == protocol.CmdConnect {
+		st = transport.NewShapeConn(st, false)
+	}
 	dispatch(st, req, u)
 }
 

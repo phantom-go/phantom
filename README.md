@@ -46,6 +46,16 @@ lines of Go) that you can actually audit.
   checked; everything else, down to a one-byte probe, goes straight to a real
   web server (HTTP/1.1, or HTTP/3 over QUIC). Scanners see a normal website,
   answered as fast as the website itself answers.
+- **Hides the handshakes inside the tunnel** — every website you open makes
+  its own TLS handshake inside the tunnel, and its sizes are what published
+  "TLS in TLS" detectors look for. Phantom pads the start of every proxied
+  connection to look like an ordinary request and response, merges small
+  writes, and sends full-size TLS records like nginx. In our lab a fixed
+  detection rule of that kind flagged 99.6% of sessions without these
+  measures and 1–5% with them, for about 27 KB of extra traffic per new
+  connection. A censor that trains a model on Phantom's own traffic can
+  still tell it apart: the research finds that multiplexing and padding
+  reduce these signs but cannot remove them.
 - **CDN-ready WebSocket mode** on a random path that only your clients know.
 
 ### 🔒 Built for security
@@ -117,12 +127,20 @@ this way.
 | Multiplexed streams (no handshake per request) | ✅ | if the app's mux is on¹ |
 | Per-stream flow control (no head-of-line blocking) | ✅ | `h2mux` only |
 | Browser-grade TLS fingerprint | ✅ | depends on the app |
+| Hides the handshakes inside the tunnel | ✅ | partly, with mux padding¹ |
 | Adaptive multi-session pool | ✅ | — |
 | Future protocol features | ✅ | — |
 
 ¹ sing-box and mihomo (Clash Meta) "multiplex" with `smux` or `h2mux` (the
 sing-box default), with or without padding, and trojan-go-style mux. Xray's
 mux and `yamux` are not supported: turn mux off in those apps.
+
+> [!TIP]
+> In sing-box or mihomo, set the multiplex options `max_connections: 4`,
+> `min_streams: 4` and `padding: true` (mihomo: `max-connections`,
+> `min-streams`). With the defaults an open connection is reused only while
+> it is idle, so most requests still pay a full handshake; padding makes the
+> handshakes inside the connection much harder to spot.
 
 > [!TIP]
 > If your `trojan://` app has a TLS 1.3 option (for example `tls13=true` in

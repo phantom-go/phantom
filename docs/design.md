@@ -46,6 +46,8 @@ independent protocol identity.
 
 - **RewindConn**: Buffers the initial read operations during parsing. If the request proves to be an unauthorized active probe, the buffer is rewound, and the raw payload is replayed seamlessly to the fallback address.
 - **MuxSession**: smux-based stream multiplexing over a secure TCP connection.
+- **CoalesceConn**: Merges the small writes of a session (smux frames, inner handshake messages) that arrive within 300 µs into one TLS record, so record sizes do not mirror the traffic inside. Large writes pass straight through, and window updates go out at once.
+- **ShapeConn**: Stream shaping. Frames and pads the first three writes in each direction of a TCP stream so that the TLS handshake of the website inside does not show its sizes (see Traffic Analysis in the protocol specification).
 - **QUICListener / DialQUIC / H3ClientConn**: QUIC with ALPN `h3`; proxy sub-connections are authenticated HTTP/3 CONNECT streams, everything else is served by the fallback website.
 - **SessionPool**: Manages active connections on the client side with automatic connection state checking and seamless reconnection.
 
@@ -75,7 +77,7 @@ independent protocol identity.
 
 ## Non-Goals
 
-- Region-specific censorship evasion logic or active obfuscation layers.
+- Region-specific censorship evasion logic or pluggable obfuscation layers. (Generic resistance to traffic analysis is part of the protocol itself.)
 - Built-in traffic routing rules, ACLs, or domain-based switching.
 - Commercial panel integrations, user billing APIs, or multi-node cluster management.
 - Video streaming unlock optimizations or residential IP proxy routing.

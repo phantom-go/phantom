@@ -1,0 +1,185 @@
+// Phantom — encrypted transport framework
+// Copyright (C) 2026 The Phantom Authors
+//
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or (at your
+// option) any later version. It is distributed WITHOUT ANY WARRANTY; without
+// even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+// PURPOSE. See the GNU AGPL <https://www.gnu.org/licenses/> for details.
+
+package transport
+
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+	"math"
+	"math/rand/v2"
+	"net"
+	"sync"
+	"time"
+)
+
+// ShapedWrites is the number of writes in each direction of a stream that
+// are shaped (protocol 0.4, "Stream shaping").
+const ShapedWrites = 3
+
+const maxShapeChunk = 65535
+
+// ShapeConn shapes the start of a proxied TCP stream.
+//
+// A website's TLS handshake, carried inside the tunnel, has tell-tale sizes:
+// a ~1.8 KB ClientHello, a few-KB server flight one round trip later, a
+// small Finished — visible from outside as burst sizes even though
+// encrypted ("TLS in TLS", the basis of published proxy detectors). The
+// first ShapedWrites writes in each direction are therefore framed as
+//
+//	LEN (2) | PADLEN (2) | data (LEN) | zero padding (PADLEN)
+//
+// and padded so that the exchange looks like an ordinary request and
+// response: the server's first answer is padded to the size of a typical
+// web response, the client's follow-ups to the size of typical requests.
+// After that the stream carries raw bytes. Receivers accept any padding.
+type ShapeConn struct {
+	rwc    io.ReadWriteCloser
+	client bool
+
+	wmu    sync.Mutex
+	writes int
+
+	reads   int
+	dataLen int // data left in the current frame
+	padLen  int // padding left in the current frame
+}
+
+// NewShapeConn shapes rwc; client selects the client's padding policy.
+func NewShapeConn(rwc io.ReadWriteCloser, client bool) *ShapeConn {
+	return &ShapeConn{rwc: rwc, client: client}
+}
+
+func logUniform(lo, hi float64) int {
+	return int(math.Exp(math.Log(lo) + rand.Float64()*(math.Log(hi)-math.Log(lo))))
+}
+
+// padding returns the padding for write i (0-based) carrying n bytes.
+func (c *ShapeConn) padding(i, n int) int {
+	var p int
+	switch {
+	case c.client && i == 0: // the request that opens the stream
+		p = rand.IntN(1201)
+	case c.client: // what follows: sized like ordinary requests
+		p = logUniform(350, 3200) - n
+	case i == 0: // the server's first answer: sized like a web response
+		p = logUniform(8000, 64000) - n
+	default:
+		p = rand.IntN(1201)
+	}
+	return min(max(p, 0), maxShapeChunk)
+}
+
+func (c *ShapeConn) Write(b []byte) (int, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	written := 0
+	for len(b) > 0 && c.writes < ShapedWrites {
+		chunk := b[:min(len(b), maxShapeChunk)]
+		pad := c.padding(c.writes, len(chunk))
+		frame := make([]byte, 4+len(chunk)+pad)
+		binary.BigEndian.PutUint16(frame[0:2], uint16(len(chunk)))
+		binary.BigEndian.PutUint16(frame[2:4], uint16(pad))
+		copy(frame[4:], chunk)
+		if _, err := c.rwc.Write(frame); err != nil {
+			return written, err
+		}
+		c.writes++
+		written += len(chunk)
+		b = b[len(chunk):]
+	}
+	if len(b) == 0 {
+		return written, nil
+	}
+	n, err := c.rwc.Write(b)
+	return written + n, err
+}
+
+// Read is not safe for concurrent use (a relay has one reader per side).
+func (c *ShapeConn) Read(p []byte) (int, error) {
+	for {
+		if c.dataLen > 0 {
+			if len(p) > c.dataLen {
+				p = p[:c.dataLen]
+			}
+			n, err := c.rwc.Read(p)
+			c.dataLen -= n
+			if err == io.EOF && c.dataLen > 0 {
+				err = io.ErrUnexpectedEOF
+			}
+			return n, err
+		}
+		if c.padLen > 0 {
+			if _, err := io.CopyN(io.Discard, c.rwc, int64(c.padLen)); err != nil {
+				if err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				return 0, err
+			}
+			c.padLen = 0
+		}
+		if c.reads >= ShapedWrites {
+			return c.rwc.Read(p)
+		}
+		var h [4]byte
+		if _, err := io.ReadFull(c.rwc, h[:]); err != nil {
+			return 0, err // io.EOF only at a frame boundary
+		}
+		c.reads++
+		c.dataLen = int(binary.BigEndian.Uint16(h[0:2]))
+		c.padLen = int(binary.BigEndian.Uint16(h[2:4]))
+	}
+}
+
+func (c *ShapeConn) Close() error { return c.rwc.Close() }
+
+// CloseWrite half-closes the stream if the underlying stream can.
+func (c *ShapeConn) CloseWrite() error {
+	if cw, ok := c.rwc.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
+func (c *ShapeConn) LocalAddr() net.Addr {
+	if a, ok := c.rwc.(interface{ LocalAddr() net.Addr }); ok {
+		return a.LocalAddr()
+	}
+	return nil
+}
+
+func (c *ShapeConn) RemoteAddr() net.Addr {
+	if a, ok := c.rwc.(interface{ RemoteAddr() net.Addr }); ok {
+		return a.RemoteAddr()
+	}
+	return nil
+}
+
+func (c *ShapeConn) SetDeadline(t time.Time) error {
+	if d, ok := c.rwc.(interface{ SetDeadline(time.Time) error }); ok {
+		return d.SetDeadline(t)
+	}
+	return nil
+}
+
+func (c *ShapeConn) SetReadDeadline(t time.Time) error {
+	if d, ok := c.rwc.(interface{ SetReadDeadline(time.Time) error }); ok {
+		return d.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func (c *ShapeConn) SetWriteDeadline(t time.Time) error {
+	if d, ok := c.rwc.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		return d.SetWriteDeadline(t)
+	}
+	return nil
+}

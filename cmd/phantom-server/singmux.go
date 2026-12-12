@@ -85,7 +85,7 @@ func serveSingMux(conn net.Conn, u *user) {
 	case singProtoSmux:
 		cfg := transport.MuxConfig(1)
 		cfg.KeepAliveDisabled = true // sing-mux clients send no keep-alives
-		sess, err := smux.Server(conn, cfg)
+		sess, err := smux.Server(transport.NewCoalesceConn(conn), cfg)
 		if err != nil {
 			return
 		}
