@@ -23,6 +23,8 @@ Phantom borrows the wire format for interoperability, but the internal
 architecture is fully independent. The URI scheme, config model, and
 session lifecycle are all Phantom-native.
 
+It is temporary and may end at any time.
+
 ## What We Will Not Do
 
 - Region-specific censorship evasion heuristics

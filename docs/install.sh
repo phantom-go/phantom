@@ -315,9 +315,7 @@ generate_config() {
     "cert_file": "$CERT_FILE",
     "key_file": "$KEY_FILE",
     "fallback_addr": "127.0.0.1:8080",
-    "ws_path": "$WS_PATH",
-    "dns_over_tls": ["9.9.9.9", "149.112.112.112"],
-    "dns_tls_name": "dns.quad9.net"
+    "ws_path": "$WS_PATH"
   }
 }
 EOF
@@ -746,9 +744,8 @@ reload_service() {
 
 # Shown under every trojan:// link.
 print_trojan_notice() {
-    echo -e "${YELLOW}  Note: trojan:// is a temporary compatibility option for apps${NC}"
-    echo -e "${YELLOW}  without phantom:// support. Fewer features; it may be${NC}"
-    echo -e "${YELLOW}  removed in a future release. Prefer the phantom:// link.${NC}"
+    echo -e "${YELLOW}  Note: trojan:// support is temporary and may end at any time.${NC}"
+    echo -e "${YELLOW}  This link will stop working then. Use the phantom:// link.${NC}"
 }
 
 # Render a single (password -> URI + QR) block. Used by [4] Show users
@@ -942,7 +939,7 @@ uninstall() {
 # Upgrade: new binary + service units, keep config / users / certificates
 # ============================================================
 # Migrates a 1.x configuration in place: certificates copied to $TLS_DIR,
-# fallback_h2_addr and DNS-over-TLS added when absent. Passwords untouched.
+# obsolete settings removed or converted. Passwords untouched.
 migrate_config() {
     local le_domain
     le_domain=$(grep -oP '"cert_file"\s*:\s*"/etc/letsencrypt/live/\K[^/"]+' "$CONFIG_DIR/config.json" 2>/dev/null || true)
@@ -966,9 +963,11 @@ srv.pop("fallback_h2_addr", None)
 # phantom-server warns if that is still the old shared default.
 if not srv.get("ws_path") and srv.get("transport") != "ws":
     srv["ws_path"] = ws_path
-if not srv.get("dns_over_tls"):
-    srv["dns_over_tls"] = ["9.9.9.9", "149.112.112.112"]
-    srv["dns_tls_name"] = "dns.quad9.net"
+# 3.1: encrypted_dns replaces dns_over_tls + dns_tls_name. The old default
+# gives way to the built-in servers; a list of one's own is kept.
+dot, name = srv.pop("dns_over_tls", None), srv.pop("dns_tls_name", "")
+if dot and set(dot) != {"9.9.9.9", "149.112.112.112"}:
+    srv["encrypted_dns"] = [s + "#" + name for s in dot]
 with open(path, "w") as f:
     json.dump(cfg, f, indent=2)
 PYEOF
@@ -995,10 +994,10 @@ upgrade() {
     install_service
     info "Upgrade complete. Existing links and QR codes keep working."
     info "phantom-server now runs as the unprivileged '$PHANTOM_USER' user and resolves"
-    info "targets with DNS-over-TLS (Quad9). To use another resolver, edit"
-    info "dns_over_tls / dns_tls_name in $CONFIG_DIR/config.json and run:"
-    info "  systemctl reload phantom-server-tcp phantom-server-quic"
-    warn "phantom-client must be updated to 3.0 as well (protocol 0.4: the session is authenticated first)."
+    info "targets over encrypted DNS only (Quad9, Cloudflare, AdGuard). To use other"
+    info "servers, set encrypted_dns in $CONFIG_DIR/config.json and run:"
+    info "  systemctl restart phantom-server-tcp phantom-server-quic"
+    warn "phantom-client must be updated to 3.x as well (protocol 0.4: the session is authenticated first)."
     info "trojan:// apps keep working; sing-box / mihomo multiplex (smux, h2mux) is now supported."
 }
 

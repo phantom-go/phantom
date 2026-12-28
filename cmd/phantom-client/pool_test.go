@@ -364,3 +364,66 @@ func TestPoolKeepsBusySessions(t *testing.T) {
 		t.Fatal("busy session was closed")
 	}
 }
+
+// Streams that open and close between two maintenance checks are use too: the
+// idle time counts from the last stream, not from the first quiet check.
+func TestPoolShortStreamsKeepSessionAlive(t *testing.T) {
+	const idle = 5 * time.Minute
+	dial, dials, _, _ := dialerFactory(0)
+	p := newSessionPool(1, 16, dial).withIdleTimeout(idle)
+	defer p.Close()
+	check := func(at time.Time) int {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.closeIdleLocked(at)
+		return len(p.sessions)
+	}
+	now := time.Now()
+	for i := 0; i < 40; i++ { // ten minutes of short streams
+		st, err := p.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+		now = now.Add(15 * time.Second)
+		check(now)
+	}
+	if n := dials.Load(); n != 1 {
+		t.Fatalf("session in regular use was closed as idle: %d dials", n)
+	}
+	if check(now.Add(idle)) != 0 {
+		t.Fatal("session not closed after a full idle period")
+	}
+}
+
+// A session whose handshake finishes after Close must not outlive the pool,
+// and a closed pool dials no more.
+func TestPoolCloseDuringDial(t *testing.T) {
+	started, finish := make(chan struct{}), make(chan struct{})
+	sess := newFakeSession(1)
+	var dials atomic.Int64
+	p := newSessionPool(1, 16, func() (pooledSession, error) {
+		dials.Add(1)
+		close(started)
+		<-finish
+		return sess, nil
+	})
+	errs := make(chan error, 2)
+	open := func() { _, err := p.OpenStream(); errs <- err }
+	go open()
+	<-started
+	go open() // waits for the dial in flight, or finds the pool closed
+	p.Close()
+	close(finish)
+	for i := 0; i < 2; i++ {
+		if err := <-errs; !errors.Is(err, errPoolClosed) {
+			t.Errorf("OpenStream: %v, want errPoolClosed", err)
+		}
+	}
+	if !sess.closed.Load() {
+		t.Error("session dialled during Close was left open")
+	}
+	if n := dials.Load(); n != 1 {
+		t.Errorf("%d dials, want 1", n)
+	}
+}

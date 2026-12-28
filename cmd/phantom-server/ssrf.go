@@ -122,9 +122,8 @@ func targetDialer(allowPrivate bool, timeout time.Duration) *net.Dialer {
 	return d
 }
 
-// targetResolver resolves relay targets. Set at startup (system resolver or
-// DNS-over-TLS); tests may replace it.
-var targetResolver resolver.Resolver = resolver.System{}
+// targetResolver resolves relay targets. Set at startup; tests replace it.
+var targetResolver resolver.Resolver
 
 // happyEyeballsDelay is how long the preferred address family gets before the
 // other family is tried in parallel (RFC 8305 recommends 250 ms; Go uses 300).
@@ -133,7 +132,9 @@ const happyEyeballsDelay = 300 * time.Millisecond
 // safeDialTCP dials target under the SSRF guard. Literal disallowed IPs are
 // rejected before any syscall; for host names the resolved addresses are
 // filtered, and every connect is re-checked on the exact socket address by
-// ssrfControl, so DNS rebinding cannot slip through.
+// ssrfControl, so DNS rebinding cannot slip through. The lookup and the
+// connection attempt get timeout each, so a slow lookup (a DNS server that is
+// down) does not leave too little time to connect.
 func safeDialTCP(target string, allowPrivate bool, timeout time.Duration) (net.Conn, error) {
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
@@ -143,18 +144,18 @@ func safeDialTCP(target string, allowPrivate bool, timeout time.Duration) (net.C
 	if err != nil {
 		return nil, fmt.Errorf("invalid port in %q", target)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	d := targetDialer(allowPrivate, timeout)
+	d := targetDialer(allowPrivate, timeout) // timeout bounds each connect
 
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if !allowPrivate && isDisallowedAddr(ip) {
 			return nil, fmt.Errorf("%w %s", errDisallowedTarget, ip)
 		}
-		return d.DialContext(ctx, "tcp", netip.AddrPortFrom(ip.Unmap(), uint16(port)).String())
+		return d.Dial("tcp", netip.AddrPortFrom(ip.Unmap(), uint16(port)).String())
 	}
 
-	addrs, err := targetResolver.LookupNetIP(ctx, host)
+	lctx, lcancel := context.WithTimeout(context.Background(), timeout)
+	addrs, err := targetResolver.LookupNetIP(lctx, host)
+	lcancel()
 	if err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", host, err)
 	}
@@ -170,6 +171,8 @@ func safeDialTCP(target string, allowPrivate bool, timeout time.Duration) (net.C
 		}
 		addrs = allowed
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	return dialHappyEyeballs(ctx, d, addrs, uint16(port))
 }
 

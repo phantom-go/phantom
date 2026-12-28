@@ -48,7 +48,11 @@ type ShapeConn struct {
 	wmu    sync.Mutex
 	writes int
 
+	// Read progress, complete enough to resume after any error: a read
+	// deadline can expire anywhere inside a frame and the relay may go on.
 	reads   int
+	hdr     [4]byte
+	hdrLen  int // header bytes received of the next frame
 	dataLen int // data left in the current frame
 	padLen  int // padding left in the current frame
 }
@@ -64,19 +68,26 @@ func logUniform(lo, hi float64) int {
 
 // padding returns the padding for write i (0-based) carrying n bytes.
 func (c *ShapeConn) padding(i, n int) int {
-	var p int
 	switch {
-	case c.client && i == 0: // the request that opens the stream
-		p = rand.IntN(1201)
-	case c.client: // what follows: sized like ordinary requests
-		p = logUniform(350, 3200) - n
-	case i == 0: // the server's first answer: sized like a web response
-		p = logUniform(8000, 64000) - n
-	default:
-		p = rand.IntN(1201)
+	case !c.client:
+		return ServerPadding(i, n)
+	case i == 0: // the request that opens the stream
+		return rand.IntN(1201)
+	default: // what follows: sized like ordinary requests
+		return max(logUniform(350, 3200)-n, 0)
 	}
-	return min(max(p, 0), maxShapeChunk)
 }
+
+// ServerPadding returns the padding for the server's write i (0-based) of a
+// stream, carrying n bytes.
+func ServerPadding(i, n int) int {
+	if i == 0 { // the first answer: sized like a web response
+		return max(responseSize()-n, 0)
+	}
+	return rand.IntN(1201)
+}
+
+func responseSize() int { return logUniform(8000, 64000) }
 
 func (c *ShapeConn) Write(b []byte) (int, error) {
 	c.wmu.Lock()
@@ -118,24 +129,30 @@ func (c *ShapeConn) Read(p []byte) (int, error) {
 			return n, err
 		}
 		if c.padLen > 0 {
-			if _, err := io.CopyN(io.Discard, c.rwc, int64(c.padLen)); err != nil {
+			n, err := io.CopyN(io.Discard, c.rwc, int64(c.padLen))
+			c.padLen -= int(n)
+			if c.padLen > 0 {
 				if err == io.EOF {
 					err = io.ErrUnexpectedEOF
 				}
 				return 0, err
 			}
-			c.padLen = 0
 		}
 		if c.reads >= ShapedWrites {
 			return c.rwc.Read(p)
 		}
-		var h [4]byte
-		if _, err := io.ReadFull(c.rwc, h[:]); err != nil {
+		n, err := io.ReadFull(c.rwc, c.hdr[c.hdrLen:])
+		c.hdrLen += n
+		if c.hdrLen < len(c.hdr) {
+			if err == io.EOF && c.hdrLen > 0 {
+				err = io.ErrUnexpectedEOF
+			}
 			return 0, err // io.EOF only at a frame boundary
 		}
+		c.hdrLen = 0
 		c.reads++
-		c.dataLen = int(binary.BigEndian.Uint16(h[0:2]))
-		c.padLen = int(binary.BigEndian.Uint16(h[2:4]))
+		c.dataLen = int(binary.BigEndian.Uint16(c.hdr[0:2]))
+		c.padLen = int(binary.BigEndian.Uint16(c.hdr[2:4]))
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/phantom-go/phantom/internal/config"
+	"github.com/phantom-go/phantom/internal/testcert"
 )
 
 // A failed local SOCKS handshake must not open (and waste) a tunnel stream.
@@ -39,10 +40,7 @@ func TestV2FailedSOCKSHandshakeOpensNoStream(t *testing.T) {
 }
 
 func TestV2WebSocketALPNKeepsChromeFingerprint(t *testing.T) {
-	cert, err := tls.LoadX509KeyPair("../../server.crt", "../../server.key")
-	if err != nil {
-		t.Skip()
-	}
+	cert := testcert.Get(t)
 	seen := make(chan string, 4)
 	ln, _ := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
 		Certificates: []tls.Certificate{cert},

@@ -37,6 +37,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,15 +86,19 @@ func serveSingMux(conn net.Conn, u *user) {
 	case singProtoSmux:
 		cfg := transport.MuxConfig(1)
 		cfg.KeepAliveDisabled = true // sing-mux clients send no keep-alives
-		sess, err := smux.Server(transport.NewCoalesceConn(conn), cfg)
+		pc := transport.NewMuxPadConn(transport.NewCoalesceConn(conn), 1)
+		sess, err := smux.Server(pc, cfg)
 		if err != nil {
 			return
 		}
 		defer sess.Close()
 		go closeIdleSmux(sess, singSessionIdle)
-		serveSmuxStreams(sess, u, handleSingStream)
+		serveSmuxStreams(sess, u, func(st *smux.Stream, u *user, release func()) {
+			handleSingStream(&trojanMuxStream{st}, u, release, pc.PadStream)
+		})
 	case singProtoH2:
-		serveSingH2(conn, u)
+		// Like smux, HTTP/2 writes small control frames of fixed sizes.
+		serveSingH2(transport.NewCoalesceConn(conn), u)
 	case singProtoYamux:
 		warnClientMux("sing-box/mihomo multiplex with yamux (use smux or h2mux)")
 	default:
@@ -170,12 +175,10 @@ func serveSingH2(conn net.Conn, u *user) {
 			}
 		},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			rc := http.NewResponseController(w)
-			if err := rc.Flush(); err != nil {
-				return
-			}
-			handleSingStream(&h2StreamConn{body: r.Body, w: w, rc: rc, local: local, remote: remote}, u, func() {})
+			st := &h2StreamConn{body: r.Body, w: w, rc: http.NewResponseController(w), local: local, remote: remote}
+			t := time.AfterFunc(h2HeaderDelay, st.sendHeader)
+			defer t.Stop()
+			handleSingStream(st, u, func() {}, st.padFirst)
 		}),
 	}
 	_ = srv.Serve(ln)
@@ -213,8 +216,9 @@ func (l *oneConnListener) Close() error {
 
 func (l *oneConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
 
-// handleSingStream serves one sing-mux stream.
-func handleSingStream(st net.Conn, u *user, release func()) {
+// handleSingStream serves one sing-mux stream. A TCP stream goes through
+// shape after its request, as in handleStream.
+func handleSingStream(st net.Conn, u *user, release func(), shape func(net.Conn) net.Conn) {
 	defer st.Close()
 	var once sync.Once
 	done := func() { once.Do(release) }
@@ -246,6 +250,7 @@ func handleSingStream(st net.Conn, u *user, release func()) {
 		return
 	}
 
+	st = shape(st)
 	switch {
 	case addr.Host == singBrutalDomain:
 		// The client asks for TCP Brutal: answer "not enabled", exactly as
@@ -474,17 +479,58 @@ func randUint32() uint32 {
 	return x
 }
 
+// h2HeaderDelay is how long the response header of an h2mux stream waits for
+// the first data. (sing-box and mihomo give up on a stream whose response
+// has not started after a few seconds.)
+const h2HeaderDelay = time.Second
+
 // h2StreamConn adapts one HTTP/2 request/response pair to net.Conn.
+//
+// The response header leaves together with the first data. For a TCP stream
+// (padFirst) it carries a padding field that makes the two as large as a
+// typical web response, so neither a small header of its own nor the size of
+// the website's first answer shows. Clients ignore fields they do not know.
 type h2StreamConn struct {
 	body          io.ReadCloser
 	w             http.ResponseWriter
 	rc            *http.ResponseController
 	local, remote net.Addr
 	wmu           sync.Mutex
+	started       bool // the response header has been written
+	padded        bool
 	closed        atomic.Bool
 }
 
 func (c *h2StreamConn) Read(b []byte) (int, error) { return c.body.Read(b) }
+
+func (c *h2StreamConn) padFirst(net.Conn) net.Conn {
+	c.wmu.Lock()
+	c.padded = true
+	c.wmu.Unlock()
+	return c
+}
+
+// startLocked writes the response header, to go out with the next flush.
+func (c *h2StreamConn) startLocked(n int) {
+	if c.started {
+		return
+	}
+	c.started = true
+	if c.padded {
+		// 'X' has an 8-bit Huffman code, so HPACK does not shrink it.
+		c.w.Header().Set("Padding", strings.Repeat("X", transport.ServerPadding(0, n)))
+	}
+	c.w.WriteHeader(http.StatusOK)
+}
+
+func (c *h2StreamConn) sendHeader() {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if !c.started && !c.closed.Load() {
+		c.startLocked(0)
+		_ = c.rc.Flush()
+	}
+}
 
 func (c *h2StreamConn) Write(b []byte) (int, error) {
 	c.wmu.Lock()
@@ -492,6 +538,7 @@ func (c *h2StreamConn) Write(b []byte) (int, error) {
 	if c.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	c.startLocked(len(b))
 	n, err := c.w.Write(b)
 	if err == nil {
 		err = c.rc.Flush()
@@ -500,7 +547,9 @@ func (c *h2StreamConn) Write(b []byte) (int, error) {
 }
 
 func (c *h2StreamConn) Close() error {
+	c.wmu.Lock()
 	c.closed.Store(true)
+	c.wmu.Unlock()
 	return c.body.Close()
 }
 

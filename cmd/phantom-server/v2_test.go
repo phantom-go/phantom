@@ -21,6 +21,7 @@ import (
 	"github.com/phantom-go/phantom/internal/auth"
 	"github.com/phantom-go/phantom/internal/metrics"
 	"github.com/phantom-go/phantom/internal/protocol"
+	"github.com/phantom-go/phantom/internal/testcert"
 	"github.com/phantom-go/phantom/internal/transport"
 )
 
@@ -282,7 +283,7 @@ func startH3(t *testing.T) *h3Harness {
 	t.Cleanup(web.Close)
 	setFallbacks(strings.TrimPrefix(web.URL, "http://"))
 
-	cert, _ := tls.LoadX509KeyPair("../../server.crt", "../../server.key")
+	cert := testcert.Get(t)
 	ql, err := transport.ListenQUIC("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
 	if err != nil {
 		t.Fatal(err)

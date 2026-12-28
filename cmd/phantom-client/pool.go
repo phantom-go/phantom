@@ -21,6 +21,9 @@ import (
 // fresh dial also failed.
 var errPoolUnavailable = errors.New("session pool: no healthy session available")
 
+// errPoolClosed is returned once Close has been called.
+var errPoolClosed = errors.New("session pool: closed")
+
 // pooledSession is the minimal behaviour the pool needs from an underlying
 // transport session (smux over TLS/WS, or a QUIC connection). Both the
 // smux-backed and QUIC-backed implementations live in main.go.
@@ -57,6 +60,7 @@ type sessionPool struct {
 	mu       sync.Mutex
 	sessions []pooledSession
 	rr       int // round-robin cursor
+	closed   bool
 
 	maxSize         int
 	growthThreshold int
@@ -77,7 +81,8 @@ type sessionPool struct {
 	// idleTimeout closes sessions that have carried no streams for this
 	// long (0 = keep sessions forever and re-dial an empty pool, the
 	// pre-2.0 always-on behaviour). idleSince records when each session
-	// was first seen idle.
+	// was first seen idle since its last use: handing out a stream clears
+	// it, so streams that come and go between two checks count as use.
 	idleTimeout time.Duration
 	idleSince   map[pooledSession]time.Time
 }
@@ -133,6 +138,7 @@ func (p *sessionPool) pickLocked() pooledSession {
 	}
 	s := p.sessions[p.rr%len(p.sessions)]
 	p.rr++
+	delete(p.idleSince, s)
 	return s
 }
 
@@ -161,6 +167,10 @@ func (p *sessionPool) OpenStream() (io.ReadWriteCloser, error) {
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, errPoolClosed
+		}
 		p.pruneLocked()
 
 		empty := len(p.sessions) == 0
@@ -244,14 +254,17 @@ func (p *sessionPool) dialLocked() (pooledSession, error) {
 	p.dialing = false
 	p.dialDone = nil
 	if err == nil {
-		if len(p.sessions) < p.maxSize {
+		switch {
+		case p.closed: // Close ran while we were dialling
+			err = errPoolClosed
+		case len(p.sessions) >= p.maxSize: // defensive: never exceed maxSize
+			err = errPoolUnavailable
+		default:
 			p.sessions = append(p.sessions, sess)
-		} else {
-			// Defensive: never exceed maxSize.
-			p.mu.Unlock()
-			close(done)
-			sess.Close()
-			return nil, errPoolUnavailable
+		}
+		if err != nil {
+			defer sess.Close()
+			sess = nil
 		}
 	}
 	p.mu.Unlock()
@@ -279,7 +292,7 @@ func (p *sessionPool) keepAlive(interval time.Duration, stop <-chan struct{}) {
 				continue
 			}
 			// Always-on mode: keep one session up even with no traffic.
-			if len(p.sessions) == 0 && !p.dialing {
+			if len(p.sessions) == 0 && !p.dialing && !p.closed {
 				_, _ = p.dialLocked()
 			} else {
 				p.mu.Unlock()
@@ -334,10 +347,12 @@ func (p *sessionPool) closeIdleLocked(now time.Time) {
 	}
 }
 
-// Close tears down every session in the pool.
+// Close tears down every session in the pool, including one still being
+// dialled. The pool cannot be used afterwards.
 func (p *sessionPool) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.closed = true
 	for _, s := range p.sessions {
 		s.Close()
 	}

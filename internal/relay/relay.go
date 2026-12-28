@@ -9,10 +9,10 @@
 //     per proxied connection. Under load that is the dominant allocation.
 //   - A shared idle timeout. The previous server code set an ABSOLUTE 5-minute
 //     deadline, which killed every long download / video stream / SSH session
-//     at exactly 5 minutes even while data was flowing. Here the deadline is
-//     extended while either direction is active and only fires after the whole
-//     connection has been silent for the idle window — which also reaps
-//     half-dead peers that never send FIN.
+//     at exactly 5 minutes even while data was flowing. Here activity in
+//     either direction extends the deadlines of BOTH ends, so they only fire
+//     after the whole connection has been silent for the idle window — which
+//     also reaps half-dead peers that never send FIN.
 //   - Correct teardown: a clean EOF half-closes the peer (CloseWrite) so the
 //     opposite direction can drain; any hard error aborts both directions
 //     immediately instead of leaving one goroutine parked until the timeout.
@@ -63,28 +63,64 @@ func GetBuffer() *[]byte { return bufPool.Get().(*[]byte) }
 // PutBuffer returns a buffer obtained from GetBuffer.
 func PutBuffer(b *[]byte) { bufPool.Put(b) }
 
+type deadliner interface{ SetDeadline(time.Time) error }
 type readDeadliner interface{ SetReadDeadline(time.Time) error }
 type writeDeadliner interface{ SetWriteDeadline(time.Time) error }
 type closeWriter interface{ CloseWrite() error }
 
+// pipeState is shared by the two directions of one pipe.
+//
+// The deadlines of both ends always lie at least idle ahead of the last
+// activity in EITHER direction, so none fires on a connection in use. That
+// matters because an expired deadline is not always a harmless interruption:
+// it closes a WebSocket, and it ends an HTTP/2 stream even when nothing is
+// being read or written. When each direction only extended its own deadlines,
+// a transfer that was silent the other way for longer than idle was cut, or
+// left the relay spinning on a reader that could only report a timeout.
 type pipeState struct {
-	idle     time.Duration
-	lastNano atomic.Int64 // last activity in either direction (UnixNano)
-	stopped  atomic.Bool  // set when the pipe is being torn down
+	idle    time.Duration
+	ends    [2]io.ReadWriter
+	start   time.Time    // base of the (monotonic) times below
+	last    atomic.Int64 // last activity
+	until   atomic.Int64 // current deadline of both ends
+	stopped atomic.Bool  // set when the pipe is being torn down
 }
 
-func (s *pipeState) touch(now time.Time) { s.lastNano.Store(now.UnixNano()) }
+// active records activity and moves the deadlines to 1.5 x idle from now once
+// less than idle is left of them: at most one update per idle/2.
+func (s *pipeState) active() {
+	if s.idle <= 0 {
+		return
+	}
+	now := time.Now()
+	at := int64(now.Sub(s.start))
+	s.last.Store(at)
+	until := s.until.Load()
+	if until-at >= int64(s.idle) {
+		return
+	}
+	d := s.idle + s.idle/2
+	if !s.until.CompareAndSwap(until, at+int64(d)) {
+		return // the other direction is doing it
+	}
+	for _, e := range s.ends {
+		if c, ok := e.(deadliner); ok {
+			_ = c.SetDeadline(now.Add(d))
+		}
+	}
+}
 
-func (s *pipeState) idleFor(now time.Time) time.Duration {
-	return now.Sub(time.Unix(0, s.lastNano.Load()))
+func (s *pipeState) idleFor() time.Duration {
+	return time.Since(s.start) - time.Duration(s.last.Load())
 }
 
 // Pipe copies a->b and b->a concurrently until both directions finish and
-// returns the byte counts. idle <= 0 disables the idle timeout. Pipe does not
+// returns the byte counts. idle <= 0 disables the idle timeout; otherwise a
+// pipe silent in both directions ends after idle to 1.5 x idle. Pipe does not
 // close a or b; the caller owns their lifetimes.
 func Pipe(a, b io.ReadWriter, idle time.Duration) (aToB, bToA int64) {
-	st := &pipeState{idle: idle}
-	st.touch(time.Now())
+	st := &pipeState{idle: idle, ends: [2]io.ReadWriter{a, b}, start: time.Now()}
+	st.active()
 
 	done := make(chan int64, 1)
 	go func() { done <- pump(b, a, st) }()
@@ -106,41 +142,21 @@ func pump(dst io.Writer, src io.Reader, st *pipeState) int64 {
 		}
 	}()
 
-	rd, canReadDL := src.(readDeadliner)
-	wd, canWriteDL := dst.(writeDeadliner)
-	useIdle := st.idle > 0
-	half := st.idle / 2
-
-	var rArmed, wArmed time.Time
 	var total int64
-	var err error
-
+	retried := false
 	for {
-		if useIdle && canReadDL {
-			now := time.Now()
-			// Re-arm lazily (at most every idle/2) so we do not pay a
-			// deadline syscall/lock on every single read.
-			if rArmed.Sub(now) < half {
-				rArmed = now.Add(st.idle)
-				_ = rd.SetReadDeadline(rArmed)
-			}
-		}
-
-		var n int
-		n, err = src.Read(buf)
+		n, rerr := src.Read(buf)
 		if n > 0 {
-			if useIdle {
-				now := time.Now()
-				st.touch(now)
-				if canWriteDL && wArmed.Sub(now) < half {
-					wArmed = now.Add(st.idle)
-					_ = wd.SetWriteDeadline(wArmed)
-				}
+			retried = false
+			st.active()
+			if st.stopped.Load() {
+				// The other direction aborted; active may just have
+				// overwritten the deadline meant to stop us.
+				break
 			}
-			var nw int
-			nw, err = writeFull(dst, buf[:n])
+			nw, werr := writeFull(dst, buf[:n])
 			total += int64(nw)
-			if err != nil {
+			if werr != nil {
 				break
 			}
 			if big == nil && n == len(buf) {
@@ -150,26 +166,29 @@ func pump(dst io.Writer, src io.Reader, st *pipeState) int64 {
 				smallPool.Put(small)
 			}
 		}
-		if err != nil {
-			if useIdle && canReadDL && isTimeout(err) && !st.stopped.Load() {
-				// Our side timed out but the other direction may still be
-				// busy (e.g. a large download with an idle upload side).
-				if st.idleFor(time.Now()) < st.idle {
-					rArmed = time.Time{}
-					continue
-				}
+		// A reader may return data together with an error: the data has been
+		// delivered above, the error still counts.
+		if rerr == nil {
+			continue
+		}
+		if errors.Is(rerr, io.EOF) {
+			// Clean end of this direction: propagate a half-close so the peer
+			// sees EOF and the opposite direction can drain naturally.
+			if cw, ok := dst.(closeWriter); ok && cw.CloseWrite() == nil {
+				return total
 			}
 			break
 		}
+		if isTimeout(rerr) && !retried && !st.stopped.Load() && st.idleFor() < st.idle {
+			// The other direction became active just as the deadline fired.
+			// Once only: a source may be unable to recover from a timeout
+			// and report it forever.
+			retried = true
+			continue
+		}
+		break
 	}
 
-	if errors.Is(err, io.EOF) {
-		// Clean end of this direction: propagate a half-close so the peer
-		// sees EOF and the opposite direction can drain naturally.
-		if cw, ok := dst.(closeWriter); ok && cw.CloseWrite() == nil {
-			return total
-		}
-	}
 	// Hard error, idle expiry, or no half-close support: stop both sides.
 	abort(dst, src, st)
 	return total

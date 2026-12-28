@@ -4,6 +4,100 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [3.1.0] - 2026-12-27
+
+Ends cancelled transfers at once instead of minutes later or never, fixes
+connections that were cut or misbehaved after five one-sided minutes, never
+looks up a destination in plaintext any more, and brings the padding of
+the native protocol to the server's side of `trojan://`. The protocol is
+unchanged (0.4). Every fix was reproduced against 3.0.0 first and has a
+regression test.
+
+### Notice
+- **`trojan://` support is temporary and may end at any time.** Its links will
+  stop working then. Use `phantom://`.
+
+### Breaking
+- **`encrypted_dns` replaces `dns_over_tls` and `dns_tls_name`.** Each server
+  is written `"IP#name on its certificate"`. The installer converts the
+  config on upgrade; by hand, remove the two old settings to use the built-in
+  servers. The server does not start while `dns_over_tls` is present.
+
+### Security & privacy
+- **No plaintext DNS, ever.** Destinations are looked up only over encrypted
+  DNS. The system resolver is no longer used: not when `encrypted_dns` is not
+  set (the built-in servers are) and not when no server answers (the
+  connection fails, and the log says why).
+- **Three operators, two transports.** Quad9, then Cloudflare, then AdGuard
+  (no filtering), each over TLS (port 853) and HTTPS (port 443). The next one
+  is asked when the last has failed or has not answered for 1.5 s, always
+  another operator over the other transport, so neither one operator nor one
+  blocked port can prevent an answer. Normally a name goes to one operator
+  only. Before, both servers were Quad9 on port 853: one blocked port took
+  out both. At startup the log says which server answered, or that none did.
+
+### Traffic analysis
+- **`trojan://` answers no longer show the website's handshake.** The first
+  answer of every proxied TCP connection is padded to the size of a typical
+  web response (8–64 KB), as `phantom://` does, without any change to the
+  app: through TLS 1.3 record padding (plain Trojan), padding frames (smux:
+  trojan-go, sing-box, mihomo) or a padded response header (`h2mux`). With a
+  sing-box client and a small HTTPS site, every first answer used to be
+  3.2 KB on the wire; now they range from about 10 to 64 KB. Limits: what the app
+  sends is up to the app, plain Trojan needs TLS 1.3 and is not padded over
+  WebSocket. Cost: up to 64 KB more per new connection, about 27 KB on
+  average. Tested with sing-box, mihomo and Xray.
+- `h2mux` sessions merge small writes into one TLS record, as smux sessions
+  already did.
+
+### Fixed
+- **Cancelled downloads were not released.** smux ends a stream with one kind
+  of frame, whether the client has only finished sending or is gone. When an
+  app cancelled a download,
+  - `phantom://` over TCP and WebSocket kept the connection to the target,
+    with up to 1 MB of data, until the idle timeout minutes later;
+  - `trojan://` over smux (trojan-go, sing-box, mihomo) went on sending the
+    whole rest of the download to a client that threw it away.
+
+  Both now end within one round trip, and so does an upload whose target has
+  gone. phantom-client and phantom-server tell each other when a stream is
+  abandoned (see "End of a Stream" in the protocol specification); this works
+  with 3.0.0 on the other side as well. QUIC, `h2mux` and plain Trojan were
+  not affected.
+- **Long one-sided transfers.** The relay extended only the read deadline of
+  the side that was sending. After five minutes of a download with nothing
+  uploaded (or the reverse), the deadline of the silent side expired:
+  - `h2mux`: a download made the server spin at full load until it ended, and
+    anything uploaded afterwards was lost; an upload was cut off;
+  - WebSocket without mux: the download was cut off.
+
+  Activity in either direction now extends the deadlines of both ends. A
+  silent connection is closed after 5 to 7.5 minutes.
+- **DNS servers that drop packets.** One unresponsive server used up the time
+  for the whole lookup: the second server was never asked, and every new name
+  failed after 10 s. Such a server now costs 1.5 s, once: for the next 10
+  minutes lookups start with the one that worked. That includes servers that
+  accept a query and never answer it. Connecting to the target has a time
+  limit of its own.
+- If only the A or only the AAAA query succeeds, the answer is kept for at
+  most 15 s instead of its full lifetime (up to 30 minutes).
+- A read deadline that expired inside a shaped frame lost the position in the
+  stream.
+- An error returned together with the last data was dropped by the relay.
+- phantom-client: a session used only by short streams could be closed as
+  idle; a session still being dialled when the pool closed was leaked.
+- phantom-client: a UDP association over QUIC could close its stream while a
+  datagram was still being written to it.
+
+### Changed
+- The tests generate their own certificate: nothing is skipped any more when
+  `server.crt` / `server.key` are missing.
+- A conformance test runs the same expectations (long one-sided transfers,
+  half-close, cancelled transfers, delivery up to the last byte, idle
+  timeout, nothing left behind) through the server over every transport and
+  `trojan://` mode; another one checks that connections sharing a session do
+  not affect one another.
+
 ## [3.0.0] - 2026-12-11
 
 Closes the last pre-authentication gap of the native protocol, hides the

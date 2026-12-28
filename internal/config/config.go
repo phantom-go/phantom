@@ -61,14 +61,16 @@ type ServerConfig struct {
 	// is deliberately used to reach a trusted private network.
 	AllowPrivateTargets bool `json:"allow_private_targets"`
 
-	// DNSOverTLS lists DNS-over-TLS resolvers (IP or IP:port, default port
-	// 853) used to resolve relay targets. Empty = the system resolver,
-	// which sends every user's lookups in plaintext to the VPS provider.
-	DNSOverTLS []string `json:"dns_over_tls,omitempty"`
+	// EncryptedDNS lists the DNS servers that resolve relay targets, each
+	// as "IP#name on its certificate". Empty = the built-in list
+	// (resolver.DefaultServers). Relay targets are never looked up in
+	// plaintext: if no server answers, the connection fails.
+	EncryptedDNS []string `json:"encrypted_dns,omitempty"`
 
-	// DNSTLSName is the certificate name of the DoT resolvers (e.g.
-	// "dns.quad9.net"). Required when dns_over_tls is set.
-	DNSTLSName string `json:"dns_tls_name,omitempty"`
+	// DNSOverTLS is the setting EncryptedDNS replaced. It is only read to
+	// refuse it: ignoring it would silently send the lookups to other
+	// servers than the ones chosen.
+	DNSOverTLS []string `json:"dns_over_tls,omitempty"`
 }
 
 type ClientConfig struct {
@@ -271,8 +273,9 @@ func (c *Config) Validate() error {
 		if c.Server.WSPath != "" && !strings.HasPrefix(c.Server.WSPath, "/") {
 			return fmt.Errorf("server.ws_path %q must start with '/'", c.Server.WSPath)
 		}
-		if len(c.Server.DNSOverTLS) > 0 && c.Server.DNSTLSName == "" {
-			return fmt.Errorf("server.dns_tls_name is required when server.dns_over_tls is set")
+		if len(c.Server.DNSOverTLS) > 0 {
+			return fmt.Errorf(`server.dns_over_tls and server.dns_tls_name have been replaced by server.encrypted_dns: ` +
+				`write each server as "IP#name on its certificate", or remove them to use the built-in servers`)
 		}
 		// Fall back to the old shared default for configs written before
 		// 2.0.1; the server warns about it (see LegacyWSPath).

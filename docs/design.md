@@ -48,12 +48,15 @@ independent protocol identity.
 - **MuxSession**: smux-based stream multiplexing over a secure TCP connection.
 - **CoalesceConn**: Merges the small writes of a session (smux frames, inner handshake messages) that arrive within 300 µs into one TLS record, so record sizes do not mirror the traffic inside. Large writes pass straight through, and window updates go out at once.
 - **ShapeConn**: Stream shaping. Frames and pads the first three writes in each direction of a TCP stream so that the TLS handshake of the website inside does not show its sizes (see Traffic Analysis in the protocol specification).
+- **MuxStream**: An smux stream that tells the peer when it is abandoned, so a cancelled transfer ends at once on both sides instead of waiting for a window that never opens.
+- **PadRecords / MuxPadConn**: The server's half of the same idea for Trojan clients, which know no shaping: the first answer is padded with TLS 1.3 record padding or with smux data for a stream that does not exist. Clients discard both without noticing.
 - **QUICListener / DialQUIC / H3ClientConn**: QUIC with ALPN `h3`; proxy sub-connections are authenticated HTTP/3 CONNECT streams, everything else is served by the fallback website.
 - **SessionPool**: Manages active connections on the client side with automatic connection state checking and seamless reconnection.
 
 ### SOCKS5 Layer (<code>internal/socks5</code>)
 
 - Handles client-side SOCKS5 CONNECT and UDP ASSOCIATE requests.
+- Answers CONNECT with success before the target has been reached. The application sends its first bytes only after that answer, and they leave together with the stream's request; waiting for the real result would cost every connection a round trip. A target that cannot be reached therefore shows up as a closed connection, not as a SOCKS error; the reason is in the server's log.
 - Parses and encapsulates standard SOCKS5 UDP framing into Trojan UDP packets.
 
 ### Metrics Layer (<code>internal/metrics</code>)

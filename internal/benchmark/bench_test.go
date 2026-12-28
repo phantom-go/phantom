@@ -7,11 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/phantom-go/phantom/internal/testcert"
 	"github.com/phantom-go/phantom/internal/transport"
 )
 
 func BenchmarkTCPRelay(b *testing.B) {
-	cert, _ := tls.LoadX509KeyPair("../../server.crt", "../../server.key")
+	cert := testcert.Get(b)
 	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
 
 	server, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
@@ -74,7 +75,7 @@ func BenchmarkQUICRelay(b *testing.B) {
 }
 
 func BenchmarkConcurrentStreams(b *testing.B) {
-	cert, _ := tls.LoadX509KeyPair("../../server.crt", "../../server.key")
+	cert := testcert.Get(b)
 	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
 
 	server, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
@@ -132,7 +133,7 @@ func BenchmarkConcurrentStreams(b *testing.B) {
 }
 
 func BenchmarkLatency(b *testing.B) {
-	cert, _ := tls.LoadX509KeyPair("../../server.crt", "../../server.key")
+	cert := testcert.Get(b)
 	tlsCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
 
 	server, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)

@@ -1,9 +1,18 @@
 package main
 
 import (
+	"context"
 	"net/netip"
+	"strconv"
 	"testing"
+	"time"
+
+	"github.com/phantom-go/phantom/internal/resolver"
 )
+
+// The real resolver, which answers "localhost" itself and is not asked for
+// any other name here.
+func init() { targetResolver, _ = resolver.New(nil, nil) }
 
 func TestSSRFGuard(t *testing.T) {
 	blocked := []string{
@@ -45,4 +54,24 @@ func TestSafeDialRejectsHostnameResolvingPrivate(t *testing.T) {
 		c.Close()
 		t.Fatal("expected refusal")
 	}
+}
+
+type slowResolver time.Duration
+
+func (d slowResolver) LookupNetIP(context.Context, string) ([]netip.Addr, error) {
+	time.Sleep(time.Duration(d))
+	return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+}
+
+// A lookup that takes the whole timeout still leaves time to connect.
+func TestSafeDialAfterSlowLookup(t *testing.T) {
+	_, port := echoServer(t, "tcp", "127.0.0.1:0", nil)
+	old := targetResolver
+	targetResolver = slowResolver(250 * time.Millisecond)
+	defer func() { targetResolver = old }()
+	c, err := safeDialTCP("slow.test:"+strconv.Itoa(int(port)), true, 200*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
 }

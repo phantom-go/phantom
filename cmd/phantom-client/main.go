@@ -268,6 +268,7 @@ type smuxSession struct {
 	sess *smux.Session
 	// underlying transport conn, closed alongside the session.
 	conn    net.Conn
+	frames  io.Writer // where sess writes its frames
 	streams atomic.Int64
 }
 
@@ -277,7 +278,7 @@ func (s *smuxSession) OpenStream() (io.ReadWriteCloser, error) {
 		return nil, err
 	}
 	s.streams.Add(1)
-	return &countedSmuxStream{Stream: st, parent: s}, nil
+	return &countedSmuxStream{MuxStream: transport.NewMuxStream(st, s.frames), parent: s}, nil
 }
 func (s *smuxSession) Healthy() bool   { return s.sess != nil && !s.sess.IsClosed() }
 func (s *smuxSession) NumStreams() int { return int(s.streams.Load()) }
@@ -293,14 +294,14 @@ func (s *smuxSession) Close() error {
 
 // countedSmuxStream decrements the parent's live-stream counter once on Close.
 type countedSmuxStream struct {
-	*smux.Stream
+	*transport.MuxStream
 	parent *smuxSession
 	once   sync.Once
 }
 
 func (c *countedSmuxStream) Close() error {
 	c.once.Do(func() { c.parent.streams.Add(-1) })
-	return c.Stream.Close()
+	return c.MuxStream.Close()
 }
 
 // dialSmuxSession performs the full uTLS (+ optional WebSocket) + smux
@@ -332,13 +333,14 @@ func dialSmuxSession(cfg *config.Config) (pooledSession, error) {
 	//    Writes are coalesced, so the session header, a stream's opening
 	//    frames and its first data leave together instead of as a series of
 	//    small fixed-size TLS records.
-	sess, err := smux.Client(&headerConn{Conn: transport.NewCoalesceConn(conn), header: buildSessionHeader(passwordHash)}, transport.MuxConfig(transport.ClientMuxVersion))
+	frames := &headerConn{Conn: transport.NewCoalesceConn(conn), header: buildSessionHeader(passwordHash)}
+	sess, err := smux.Client(frames, transport.MuxConfig(transport.ClientMuxVersion))
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
 
-	return &smuxSession{sess: sess, conn: conn}, nil
+	return &smuxSession{sess: sess, conn: conn, frames: frames}, nil
 }
 
 // buildSessionHeader opens a multiplexed session (protocol 0.4): the
@@ -579,7 +581,11 @@ var firstPayloadPool = sync.Pool{New: func() any { b := make([]byte, 16<<10); re
 // whoever sent last. The socket is also bound to the control connection's
 // local IP, so UDP works when the SOCKS listener is on a LAN address
 // (previously it always bound 127.0.0.1, unreachable from LAN clients).
-func handleUDP(tcpConn net.Conn, stream io.ReadWriteCloser) {
+//
+// The caller owns stream and must close it when handleUDP returns; that also
+// ends the goroutine reading from it. No write is in progress by then: an
+// HTTP/3 stream must not be closed during one.
+func handleUDP(tcpConn net.Conn, stream io.ReadWriter) {
 	localIP := net.IPv4(127, 0, 0, 1)
 	if la, ok := tcpConn.LocalAddr().(*net.TCPAddr); ok && la.IP != nil && !la.IP.IsUnspecified() {
 		localIP = la.IP
@@ -595,7 +601,6 @@ func handleUDP(tcpConn net.Conn, stream io.ReadWriteCloser) {
 		return
 	}
 	defer udpConn.Close()
-	defer stream.Close()
 
 	bound := udpConn.LocalAddr().(*net.UDPAddr)
 	if err := socks5.SendReply(tcpConn, socks5.RepSuccess, bound.IP.String(), uint16(bound.Port)); err != nil {
@@ -604,10 +609,11 @@ func handleUDP(tcpConn net.Conn, stream io.ReadWriteCloser) {
 	}
 
 	done := make(chan struct{}, 3)
+	writerDone := make(chan struct{})
 	var clientUDPAddr atomic.Pointer[net.UDPAddr]
 
 	go func() {
-		defer func() { done <- struct{}{} }()
+		defer func() { close(writerDone); done <- struct{}{} }()
 		big := make([]byte, 65535)
 		for {
 			n, addr, err := udpConn.ReadFromUDP(big)
@@ -668,4 +674,9 @@ func handleUDP(tcpConn net.Conn, stream io.ReadWriteCloser) {
 	}()
 
 	<-done
+	udpConn.Close()
+	if d, ok := stream.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = d.SetWriteDeadline(time.Now()) // unblock a pending write
+	}
+	<-writerDone
 }

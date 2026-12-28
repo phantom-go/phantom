@@ -12,6 +12,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -129,6 +130,9 @@ func serveAuthenticated(conn net.Conn, h *protocol.Header, m *metrics.Metrics) {
 		serveSingMux(conn, u)
 	default:
 		noteTrojanClient()
+		if req.Command == protocol.CmdConnect {
+			transport.PadRecords(conn)
+		}
 		dispatch(conn, req, u)
 	}
 }
@@ -159,24 +163,54 @@ func serveMuxSession(conn net.Conn, u *user) {
 	}
 	conn.SetReadDeadline(time.Time{})
 	// Version 2 is phantom-client, whose streams are shaped; version 1 is a
-	// trojan-go-compatible client, whose streams are not.
+	// trojan-go-compatible client, which the server can only send padding to.
 	shaped := v[0] == 2
 	if !shaped {
 		noteTrojanClient()
 	}
 	cc := transport.NewCoalesceConn(conn)
-	sess, err := transport.AcceptMuxSessionVersion(&peekedConn{Conn: cc, r: io.MultiReader(bytes.NewReader(v[:]), conn)}, v[0])
+	pc := transport.NewMuxPadConn(cc, v[0])
+	sess, err := transport.AcceptMuxSessionVersion(&peekedConn{Conn: pc, r: io.MultiReader(bytes.NewReader(v[:]), conn)}, v[0])
 	if err != nil {
 		log.Debug("not an smux session", "user", u.tag, "err", err)
 		return
 	}
 	defer sess.Close()
-	serveSmuxStreams(sess, u, func(st net.Conn, u *user, release func()) { handleStream(st, u, release, shaped) })
+	serveSmuxStreams(sess, u, func(st *smux.Stream, u *user, release func()) {
+		if shaped {
+			handleStream(transport.NewMuxStream(st, cc), u, release, shapeStream)
+		} else {
+			handleStream(&trojanMuxStream{st}, u, release, pc.PadStream)
+		}
+	})
 }
+
+// trojanMuxStream is an smux stream of a Trojan client.
+//
+// The smux libraries of these clients (trojan-go, sing-box, mihomo) have no
+// half-close: the end of the stream means that the client has closed it and
+// drops whatever else is sent. Without flow control in smux version 1 nothing
+// would stop the server from sending it, so a cancelled download went on to
+// its end. Reading past the end is therefore an error, which ends the relay
+// in both directions, and not io.EOF, which would end only one.
+type trojanMuxStream struct{ *smux.Stream }
+
+var errStreamClosed = errors.New("stream closed by the client")
+
+func (s *trojanMuxStream) Read(b []byte) (int, error) {
+	n, err := s.Stream.Read(b)
+	if err == io.EOF {
+		err = errStreamClosed
+	}
+	return n, err
+}
+
+// shapeStream is the server's end of a shaped stream (protocol 0.4).
+func shapeStream(st net.Conn) net.Conn { return transport.NewShapeConn(st, false) }
 
 // serveSmuxStreams runs handle for every stream of sess, with at most
 // maxPendingPerSession streams still sending their request at once.
-func serveSmuxStreams(sess *smux.Session, u *user, handle func(net.Conn, *user, func())) {
+func serveSmuxStreams(sess *smux.Session, u *user, handle func(*smux.Stream, *user, func())) {
 	sem := make(chan struct{}, maxPendingPerSession)
 	for {
 		st, err := sess.AcceptStream()
@@ -194,9 +228,9 @@ func serveSmuxStreams(sess *smux.Session, u *user, handle func(net.Conn, *user, 
 }
 
 // handleStream serves one stream of an authenticated session (smux stream
-// or HTTP/3 CONNECT stream): a stream request, then payload — shaped for
-// TCP streams of phantom-client sessions (protocol 0.4, "Stream shaping").
-func handleStream(st net.Conn, u *user, release func(), shaped bool) {
+// or HTTP/3 CONNECT stream): a stream request, then payload. The payload of a
+// TCP stream goes through shape, which hides the sizes of what it carries.
+func handleStream(st net.Conn, u *user, release func(), shape func(net.Conn) net.Conn) {
 	defer st.Close()
 	var once sync.Once
 	done := func() { once.Do(release) }
@@ -209,8 +243,8 @@ func handleStream(st net.Conn, u *user, release func(), shaped bool) {
 		return // empty or malformed stream: the session is authenticated, just close it
 	}
 	st.SetReadDeadline(time.Time{})
-	if shaped && req.Command == protocol.CmdConnect {
-		st = transport.NewShapeConn(st, false)
+	if req.Command == protocol.CmdConnect {
+		st = shape(st)
 	}
 	dispatch(st, req, u)
 }
@@ -249,7 +283,7 @@ func dialTarget(target string, u *user) (net.Conn, error) {
 
 // relayTo pipes conn <-> remote and accounts the traffic to u.
 func relayTo(conn, remote net.Conn, u *user) {
-	sent, recv := relay.Pipe(conn, remote, relay.DefaultIdleTimeout)
+	sent, recv := relay.Pipe(conn, remote, relayIdleTimeout)
 	u.stats.Sent.Add(uint64(sent))
 	u.stats.Received.Add(uint64(recv))
 }

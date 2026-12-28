@@ -31,6 +31,7 @@ import (
 	"github.com/phantom-go/phantom/internal/config"
 	"github.com/phantom-go/phantom/internal/logger"
 	"github.com/phantom-go/phantom/internal/metrics"
+	"github.com/phantom-go/phantom/internal/relay"
 	"github.com/phantom-go/phantom/internal/resolver"
 	"github.com/phantom-go/phantom/internal/transport"
 )
@@ -87,6 +88,7 @@ var tcpNextProtos = []string{"http/1.1"}
 var (
 	handshakeTimeout = handshakeTimeoutDefault
 	probeIdleTimeout = probeIdleTimeoutDefault
+	relayIdleTimeout = relay.DefaultIdleTimeout
 )
 
 var (
@@ -96,8 +98,7 @@ var (
 )
 
 // trojanNotice is logged at startup and on the first trojan:// connection.
-const trojanNotice = "trojan:// compatibility is temporary and has fewer features; " +
-	"it may be removed in a future release. Use phantom:// for full performance and security."
+const trojanNotice = "trojan:// support is temporary and may end at any time; use phantom://."
 
 var trojanSeen sync.Once
 
@@ -120,12 +121,15 @@ func (cs *certStore) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return cs.cert.Load(), nil
 }
 
-// newResolver builds the target resolver from config.
-func newResolver(sc *config.ServerConfig) (resolver.Resolver, error) {
-	if len(sc.DNSOverTLS) == 0 {
-		return resolver.System{}, nil
+// checkDNS logs whether relay targets can be resolved. There is no plaintext
+// fallback, so without DNS every connection to a domain name fails.
+func checkDNS(r *resolver.Encrypted) {
+	server, err := r.Check()
+	if err != nil {
+		log.Error("no encrypted DNS server can be reached: connections to domain names will fail until one can", "err", err)
+		return
 	}
-	return resolver.NewDoT(sc.DNSOverTLS, sc.DNSTLSName, resolver.System{}, log)
+	log.Info("relay targets are resolved over encrypted DNS only", "server", server)
 }
 
 func main() {
@@ -171,13 +175,14 @@ func main() {
 	}
 	setFallbacks(cfg.Server.FallbackAddr)
 
-	if targetResolver, err = newResolver(&cfg.Server); err != nil {
-		log.Error("dns", "err", err)
+	dns, err := resolver.New(cfg.Server.EncryptedDNS, log)
+	if err != nil {
+		log.Error("encrypted_dns", "err", err)
 		os.Exit(1)
 	}
-	if len(cfg.Server.DNSOverTLS) == 0 {
-		log.Info("relay targets are resolved with the system resolver (plaintext); set dns_over_tls for private lookups")
-	}
+	defer dns.Close()
+	targetResolver = dns
+	go checkDNS(dns)
 
 	certs := &certStore{}
 	if err := certs.load(cfg.Server.CertFile, cfg.Server.KeyFile); err != nil {
@@ -266,7 +271,7 @@ func main() {
 		_ = httpServer.Serve(ln)
 
 	default:
-		ln, err := tls.Listen("tcp", cfg.Server.Listen, tlsCfg)
+		ln, err := transport.ListenTLS("tcp", cfg.Server.Listen, tlsCfg)
 		if err != nil {
 			log.Error("listen", "err", err)
 			os.Exit(1)
@@ -280,9 +285,6 @@ func main() {
 	}
 
 	waitTimeout(&wg, shutdownGrace)
-	if d, ok := targetResolver.(*resolver.DoT); ok {
-		d.Close()
-	}
 	log.Info("shutdown complete")
 }
 

@@ -1,8 +1,12 @@
 package transport
 
 import (
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtaci/smux"
@@ -61,4 +65,62 @@ func AcceptMuxSessionVersion(conn net.Conn, firstByte byte) (*smux.Session, erro
 	default:
 		return nil, ErrUnknownMuxVersion
 	}
+}
+
+// MuxStream is a stream of an smux version 2 session that tells the peer when
+// it is abandoned.
+//
+// smux ends a stream with one kind of frame, whether the sender is only done
+// writing or has gone for good. A peer that keeps writing therefore cannot
+// know that nobody reads any more: a cancelled download held its connection
+// to the target, blocked on the full window, until the idle timeout.
+//
+// Closing a MuxStream before the peer's end of stream was read sends one more
+// frame: a window update that claims more bytes than the peer can have sent.
+// The peer's smux fails the stream's writes for it (ErrConsumed) and leaves
+// the session alone.
+//
+// That is how smux 1.5.58 behaves, not something it promises. Before moving to
+// another version, TestMuxStreamAbandoned and TestSharedSession (in
+// cmd/phantom-server) must pass with it.
+type MuxStream struct {
+	*smux.Stream
+	conn     io.Writer
+	received atomic.Uint32
+	ended    atomic.Bool // read up to the peer's end of stream
+	once     sync.Once
+}
+
+// NewMuxStream wraps st. conn is the connection the session writes to; its
+// Write must be safe for concurrent use, one frame per call.
+func NewMuxStream(st *smux.Stream, conn io.Writer) *MuxStream {
+	return &MuxStream{Stream: st, conn: conn}
+}
+
+func (s *MuxStream) Read(b []byte) (int, error) {
+	n, err := s.Stream.Read(b)
+	s.received.Add(uint32(n))
+	if err == io.EOF {
+		s.ended.Store(true)
+	}
+	return n, err
+}
+
+// Close closes the stream. The error includes a failure to tell the peer.
+func (s *MuxStream) Close() error {
+	err := s.Stream.Close()
+	s.once.Do(func() {
+		if s.ended.Load() {
+			return
+		}
+		// Beyond anything the window (MaxStreamBuffer) allows, yet positive
+		// in smux's 32-bit modular arithmetic.
+		f := [16]byte{0: 2, 1: 4, 2: 8} // version, UPD, length
+		binary.LittleEndian.PutUint32(f[4:], s.ID())
+		binary.LittleEndian.PutUint32(f[8:], s.received.Load()+1<<30)
+		if _, werr := s.conn.Write(f[:]); err == nil {
+			err = werr
+		}
+	})
+	return err
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -50,25 +51,51 @@ func (r *recConn) snapshot() [][]byte {
 	return append([][]byte(nil), r.writes...)
 }
 
+// The tests never rely on scheduling: a conn whose writes must not be
+// flushed by the timer gets a delay of an hour, and a flush that must
+// happen is waited for.
+const never = time.Hour
+
+func waitWrites(t *testing.T, r *recConn, n int) [][]byte {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := r.snapshot()
+		if len(got) >= n || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestCoalesceMergesSmallWrites(t *testing.T) {
 	r := newRecConn()
-	c := NewCoalesceConn(r)
+	c := newCoalesceConn(r, never)
 	c.Write([]byte("session-header|"))
 	c.Write([]byte("SYN|"))
 	c.Write([]byte("request|data"))
 	if got := r.snapshot(); len(got) != 0 {
 		t.Fatalf("flushed before the delay: %q", got)
 	}
-	time.Sleep(10 * coalesceDelay)
-	got := r.snapshot()
-	if len(got) != 1 || string(got[0]) != "session-header|SYN|request|data" {
-		t.Fatalf("want one merged write, got %q", got)
+
+	r2 := newRecConn()
+	c2 := newCoalesceConn(r2, time.Millisecond)
+	c2.Write([]byte("session-header|"))
+	c2.Write([]byte("SYN|"))
+	c2.Write([]byte("request|data"))
+	got := waitWrites(t, r2, 1)
+	var all []byte
+	for _, b := range got {
+		all = append(all, b...)
+	}
+	if string(all) != "session-header|SYN|request|data" {
+		t.Fatalf("not flushed after the delay: %q", got)
 	}
 }
 
 func TestCoalesceBulkBypassAndThreshold(t *testing.T) {
 	r := newRecConn()
-	c := NewCoalesceConn(r)
+	c := newCoalesceConn(r, never)
 	big := bytes.Repeat([]byte{7}, coalesceMax)
 	c.Write(big) // empty buffer + large write: straight through
 	if got := r.snapshot(); len(got) != 1 || len(got[0]) != coalesceMax {
@@ -81,15 +108,12 @@ func TestCoalesceBulkBypassAndThreshold(t *testing.T) {
 	if got := r.snapshot(); len(got) != 2 || len(got[1]) != coalesceMax {
 		t.Fatalf("threshold flush: %d writes", len(got))
 	}
-	time.Sleep(10 * coalesceDelay) // the rest follows after the delay
-	if got := r.snapshot(); len(got) != 3 || len(got[2]) != 17000-coalesceMax {
-		t.Fatalf("remainder: %d writes", len(got))
-	}
+	c.Close() // the remainder (17000 - coalesceMax) is still buffered: dropped
 
 	// Buffered data + a large write: the buffer is topped up to one full
 	// record, the rest goes out directly, in order.
 	r2 := newRecConn()
-	c2 := NewCoalesceConn(r2)
+	c2 := newCoalesceConn(r2, never)
 	head, bulk := []byte("smux-frame-header"), make([]byte, 40000)
 	for i := range bulk {
 		bulk[i] = byte(i)
@@ -108,7 +132,7 @@ func TestCoalesceBulkBypassAndThreshold(t *testing.T) {
 // A window update goes out at once, with whatever is buffered.
 func TestCoalesceWindowUpdateNotDelayed(t *testing.T) {
 	r := newRecConn()
-	c := NewCoalesceConn(r)
+	c := newCoalesceConn(r, never)
 	c.Write([]byte("frame"))
 	c.Write([]byte{2, 4, 8, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16, 0})
 	if got := r.snapshot(); len(got) != 1 || len(got[0]) != 21 {
@@ -138,10 +162,14 @@ func TestCoalesceOrderUnderConcurrency(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
-	time.Sleep(10 * coalesceDelay)
 	var all []byte
-	for _, b := range r.snapshot() {
-		all = append(all, b...)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(all) != writers*per*3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		all = all[:0]
+		for _, b := range r.snapshot() {
+			all = append(all, b...)
+		}
 	}
 	if len(all) != writers*per*3 {
 		t.Fatalf("lost bytes: %d", len(all))
@@ -160,9 +188,21 @@ func TestCoalesceOrderUnderConcurrency(t *testing.T) {
 func TestCoalesceErrorAndCloseUnblocks(t *testing.T) {
 	r := newRecConn()
 	r.fail = errors.New("broken pipe")
-	c := NewCoalesceConn(r)
+	c := newCoalesceConn(r, time.Millisecond)
 	c.Write([]byte("x"))
-	time.Sleep(10 * coalesceDelay)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.mu.Lock()
+		err := c.err
+		c.mu.Unlock()
+		if err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("flush error not recorded")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if _, err := c.Write([]byte("y")); err == nil {
 		t.Fatal("write error not reported")
 	}
@@ -313,3 +353,46 @@ type rwNop struct{ io.Reader }
 
 func (rwNop) Write(b []byte) (int, error) { return len(b), nil }
 func (rwNop) Close() error                { return nil }
+
+// stutterReader interrupts its data with a timeout after every k bytes.
+type stutterReader struct {
+	rwNop
+	data    []byte
+	k, left int
+}
+
+func (s *stutterReader) Read(p []byte) (int, error) {
+	if len(s.data) == 0 {
+		return 0, io.EOF
+	}
+	if s.left == 0 {
+		s.left = s.k
+		return 0, os.ErrDeadlineExceeded
+	}
+	n := copy(p[:min(len(p), s.left)], s.data)
+	s.data = s.data[n:]
+	s.left -= n
+	return n, nil
+}
+
+// A read deadline that expires inside a frame (header, data or padding) must
+// not lose the position in the stream.
+func TestShapeReadResumesAfterTimeout(t *testing.T) {
+	writes := [][]byte{[]byte("first"), []byte("second"), []byte("third"), []byte("raw bytes")}
+	wire := bytes.Join(wireOf(t, true, writes...), nil)
+	want := bytes.Join(writes, nil)
+	for _, k := range []int{1, 3, 7, 100, 5000} {
+		r := NewShapeConn(&stutterReader{data: wire, k: k}, false)
+		var got []byte
+		var err error
+		buf := make([]byte, 64)
+		for err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			var n int
+			n, err = r.Read(buf)
+			got = append(got, buf[:n]...)
+		}
+		if err != io.EOF || !bytes.Equal(got, want) {
+			t.Errorf("timeout every %d bytes: got %q, %v", k, got, err)
+		}
+	}
+}

@@ -4,13 +4,12 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"testing"
+
+	"github.com/phantom-go/phantom/internal/testcert"
 )
 
 func pinServer(t *testing.T) (string, []byte) {
-	cert, err := tls.LoadX509KeyPair("../../server.crt", "../../server.key")
-	if err != nil {
-		t.Skip("no test cert")
-	}
+	cert := testcert.Get(t)
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
 	if err != nil {
 		t.Fatal(err)

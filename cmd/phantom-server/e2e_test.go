@@ -16,6 +16,7 @@ import (
 	"github.com/phantom-go/phantom/internal/logger"
 	"github.com/phantom-go/phantom/internal/metrics"
 	"github.com/phantom-go/phantom/internal/protocol"
+	"github.com/phantom-go/phantom/internal/testcert"
 	"github.com/phantom-go/phantom/internal/transport"
 )
 
@@ -67,12 +68,10 @@ func startServer(t *testing.T, maxFailures int) *harness {
 		allowPrivateTargets = true
 		handshakeTimeout = 1 * time.Second
 		probeIdleTimeout = 2 * time.Second
+		relayIdleTimeout = 2 * time.Second
 	})
 
-	cert, err := tls.LoadX509KeyPair("../../server.crt", "../../server.key")
-	if err != nil {
-		t.Skip("server.crt/server.key not present at repo root")
-	}
+	cert := testcert.Get(t)
 	h := &harness{tlsCli: &tls.Config{InsecureSkipVerify: true}}
 
 	_, h.echoPort = echoServer(t, "tcp", "127.0.0.1:0", nil)
@@ -80,7 +79,7 @@ func startServer(t *testing.T, maxFailures int) *harness {
 	fbLn, _ := echoServer(t, "tcp", "127.0.0.1:0", []byte("FALLBACK"))
 	setFallbacks(fbLn.Addr().String())
 
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: tcpNextProtos})
+	ln, err := transport.ListenTLS("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: tcpNextProtos})
 	if err != nil {
 		t.Fatal(err)
 	}

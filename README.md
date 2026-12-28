@@ -1,6 +1,6 @@
 # Phantom
 
-![Version](https://img.shields.io/badge/version-v3.0.0-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)
+![Version](https://img.shields.io/badge/version-v3.1.0-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)
 
 **A next-generation encrypted transport, built from the ground up for speed,
 stealth and security — with its own native `phantom://` protocol.**
@@ -8,13 +8,12 @@ stealth and security — with its own native `phantom://` protocol.**
 One connection carries every request. QUIC that speaks standard HTTP/3. A TLS
 handshake modelled on Chrome's, with post-quantum key exchange. A server that
 looks like an ordinary website to anyone who probes it, and serves nothing
-else before the password is checked. And a compact codebase (about 6,000
+else before the password is checked. And a compact codebase (about 7,000
 lines of Go) that you can actually audit.
 
-> [!NOTE]
-> Use **`phantom://`** links for the full feature set. `trojan://` links are a
-> temporary compatibility option for apps that don't support Phantom yet —
-> fewer features, and may be removed in a future release.
+> [!IMPORTANT]
+> **`trojan://` support is temporary and may end at any time.** Its links will
+> stop working then. Use **`phantom://`**.
 
 ---
 
@@ -61,9 +60,11 @@ lines of Go) that you can actually audit.
 ### 🔒 Built for security
 - **Certificate pinning** — real man-in-the-middle protection even on
   IP-only, self-signed servers.
-- **Private DNS** — the server looks up destinations over DNS-over-TLS with
-  padded queries, instead of sending every domain in plaintext to the hosting
-  provider's resolver. (As with any proxy, the provider can still see the
+- **Private DNS, without exceptions** — the server looks up destinations only
+  over encrypted DNS, with padded queries, never in plaintext through the
+  hosting provider's resolver. Three independent operators (Quad9, Cloudflare,
+  AdGuard), each over TLS (port 853) and HTTPS (port 443), stand in for one
+  another; if none of them answers, the connection fails. (As with any proxy, the provider can still see the
   destination IPs and the TLS server names of the connections it carries.)
 - **Brute-force protection** — automatic bans, IPv6-aware (per /64), with
   per-source limits so a single source cannot lock other users out.
@@ -92,8 +93,7 @@ lines of Go) that you can actually audit.
 
 > Measured on a 4-vCPU virtual machine, TLS + smux over loopback. Results vary
 > with hardware and network. Reproduce with
-> `go test -run xxx -bench . -benchmem ./internal/benchmark/`
-> (needs `server.crt` / `server.key` in the repo root).
+> `go test -run xxx -bench . -benchmem ./internal/benchmark/`.
 
 **Resource gains** (each pair measured on the same machine with the same
 toolchain):
@@ -127,25 +127,29 @@ this way.
 | Multiplexed streams (no handshake per request) | ✅ | if the app's mux is on¹ |
 | Per-stream flow control (no head-of-line blocking) | ✅ | `h2mux` only |
 | Browser-grade TLS fingerprint | ✅ | depends on the app |
-| Hides the handshakes inside the tunnel | ✅ | partly, with mux padding¹ |
+| Hides the handshakes inside the tunnel | ✅ both directions | server's side only² |
 | Adaptive multi-session pool | ✅ | — |
 | Future protocol features | ✅ | — |
 
 ¹ sing-box and mihomo (Clash Meta) "multiplex" with `smux` or `h2mux` (the
 sing-box default), with or without padding, and trojan-go-style mux. Xray's
 mux and `yamux` are not supported: turn mux off in those apps.
+² The server pads its first answer in every `trojan://` mode, with no change to
+the app (without mux: TLS 1.3 only, and not over WebSocket). What the app
+sends, only the app can pad: sing-box and mihomo do with `padding: true`.
 
 > [!TIP]
 > In sing-box or mihomo, set the multiplex options `max_connections: 4`,
 > `min_streams: 4` and `padding: true` (mihomo: `max-connections`,
 > `min-streams`). With the defaults an open connection is reused only while
-> it is idle, so most requests still pay a full handshake; padding makes the
-> handshakes inside the connection much harder to spot.
+> it is idle, so most requests still pay a full handshake; padding also hides
+> the sizes of what the app sends.
 
 > [!TIP]
 > If your `trojan://` app has a TLS 1.3 option (for example `tls13=true` in
 > Quantumult X), turn it on: every new connection saves one round trip, and
-> the server certificate is sent encrypted instead of in plain text.
+> the server certificate is sent encrypted instead of in plain text, and the
+> server can pad its answers.
 
 ---
 
@@ -174,10 +178,10 @@ Run it again to manage the server:
 
 **Upgrading?** Choose `[2]`: it installs the latest release and keeps every
 user, password and certificate, so existing links keep working.
-**phantom-client and phantom-server must both be 3.0** (the session is now
+**phantom-client and phantom-server must both be 3.x** (the session is now
 authenticated before anything else); `trojan://` apps are not affected.
 Upgrades from 1.x also move the service to the unprivileged `phantom` user
-and enable DNS-over-TLS; self-signed servers from before 2.0 keep their old
+and enable encrypted DNS; self-signed servers from before 2.0 keep their old
 certificate so pinned clients keep working (reinstall with `[1]` for a
 neutral one). Details: [Changelog](CHANGELOG.md).
 
@@ -199,8 +203,6 @@ disconnecting anyone else.
     "cert_file": "/path/to/cert.pem",
     "key_file": "/path/to/key.pem",
     "fallback_addr": "127.0.0.1:8080",
-    "dns_over_tls": ["9.9.9.9", "149.112.112.112"],
-    "dns_tls_name": "dns.quad9.net",
     "transport": "tcp"
   }
 }
@@ -245,8 +247,7 @@ Without the pin, `verify: false` does not check who you are talking to.
 | `allow_lan_socks5` | client | `false` | allow SOCKS5 on a non-loopback address (it has no password!) |
 | `trust_proxy_headers` | server | `false` | trust `X-Real-IP` / `X-Forwarded-For` — only behind your own reverse proxy |
 | `allow_private_targets` | server | `false` | let clients reach private / internal addresses |
-| `dns_over_tls` | server | — | DoT resolver IPs (port 853 default); empty = system resolver (plaintext) |
-| `dns_tls_name` | server | — | certificate name of the DoT resolvers, e.g. `dns.quad9.net` |
+| `encrypted_dns` | server | built-in | DNS servers for destinations, in order: `"IP#name on its certificate"`, e.g. `["9.9.9.9#dns.quad9.net"]`. Asked over TLS (853) and HTTPS (443, path `/dns-query`); with `IP:port#name` only over TLS on that port. Default: Quad9, Cloudflare, AdGuard (no filtering) |
 
 Log level: `--log-level` or `PHANTOM_LOG_LEVEL` (`debug`, `info`, `warn`, `error`).
 

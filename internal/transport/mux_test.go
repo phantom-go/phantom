@@ -1,10 +1,13 @@
 package transport
 
 import (
+	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/xtaci/smux"
 )
 
 // With smux v1 a stream whose reader is stalled eventually exhausts the
@@ -96,5 +99,67 @@ func TestMuxHelpersAgree(t *testing.T) {
 	buf := make([]byte, 2)
 	if _, err := io.ReadFull(st, buf); err != nil {
 		t.Fatalf("helpers disagree on smux version: %v", err)
+	}
+}
+
+// Closing a stream fails the peer's pending write if the peer was still
+// sending, and does nothing to a stream that ended normally or to the session.
+func TestMuxStreamAbandoned(t *testing.T) {
+	a, b := net.Pipe()
+	ca, cb := NewCoalesceConn(a), NewCoalesceConn(b)
+	cli, err := NewMuxSession(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	srv, err := AcceptMuxSession(cb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	open := func() (*MuxStream, *MuxStream) {
+		t.Helper()
+		c, err := cli.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Write([]byte("x"))
+		s, err := srv.AcceptStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.ReadFull(s, make([]byte, 1))
+		return NewMuxStream(c, ca), NewMuxStream(s, cb)
+	}
+
+	c, s := open()
+	failed := make(chan error, 1)
+	go func() {
+		_, err := s.Write(make([]byte, 8<<20)) // far beyond the window
+		failed <- err
+	}()
+	if _, err := io.ReadFull(c, make([]byte, 100<<10)); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	select {
+	case err := <-failed:
+		if !errors.Is(err, smux.ErrConsumed) {
+			t.Errorf("abandoned stream: %v, want ErrConsumed", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("write to an abandoned stream still blocks")
+	}
+	s.Close()
+
+	// The session goes on, and an ordinary end delivers everything.
+	c, s = open()
+	go func() { s.Write([]byte("all of it")); s.Close() }()
+	if got, err := io.ReadAll(struct{ io.Reader }{c}); string(got) != "all of it" || err != nil {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	c.Close()
+	if cli.IsClosed() || srv.IsClosed() {
+		t.Fatal("session closed")
 	}
 }

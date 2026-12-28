@@ -16,13 +16,19 @@
 // sees every domain every user visits, and each new proxied connection pays
 // a DNS round trip.
 //
-// DoT fixes both: queries go over TLS (RFC 7858) on a small pool of
-// persistent connections, are padded to a block size (RFC 8467) so their
-// length does not reveal the domain length, answers are cached for their TTL,
-// and identical concurrent lookups are coalesced.
+// Encrypted fixes both: queries go only over TLS, are padded to a block size
+// (RFC 8467) so their length does not reveal the domain length, answers are
+// cached for their TTL, and identical concurrent lookups are coalesced.
+//
+// There is no plaintext fallback. Several operators are used instead, each
+// over two transports: DNS over TLS (RFC 7858, port 853) and, because port
+// 853 is easily blocked, DNS over HTTPS (RFC 8484, port 443). If none of them
+// answers, the lookup fails. No single operator or port can prevent an answer:
+// see Encrypted.query.
 package resolver
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -32,6 +38,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"strings"
 	"sync"
@@ -46,12 +53,15 @@ type Resolver interface {
 	LookupNetIP(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
-// System is the operating system's resolver (the pre-2.0 behaviour).
-type System struct{}
-
-// LookupNetIP implements Resolver.
-func (System) LookupNetIP(ctx context.Context, host string) ([]netip.Addr, error) {
-	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+// DefaultServers are used when none are configured: three independent
+// operators that validate DNSSEC, over IPv4 and IPv6.
+var DefaultServers = []string{
+	"9.9.9.9#dns.quad9.net",
+	"1.1.1.1#one.one.one.one",
+	"94.140.14.140#unfiltered.adguard-dns.com",
+	"[2620:fe::fe]#dns.quad9.net",
+	"[2606:4700:4700::1111]#one.one.one.one",
+	"[2a10:50c0::1:ff]#unfiltered.adguard-dns.com",
 }
 
 const (
@@ -60,19 +70,45 @@ const (
 	negativeTTL  = 15 * time.Second
 	maxCache     = 8192
 	maxIdleConns = 4
-	exchangeTO   = 5 * time.Second
+	connectTO    = 2 * time.Second // TCP + TLS handshake with a server
+	exchangeTO   = 5 * time.Second // connecting (if needed) and one query
+	lookupTO     = 10 * time.Second
+	// hedgeDelay is how long an endpoint is waited for before the next one
+	// is asked as well.
+	hedgeDelay = 1500 * time.Millisecond
+	// stickyTime is how long lookups start with the endpoint that worked
+	// after an earlier one gave no answer.
+	stickyTime   = 10 * time.Minute
 	paddingBlock = 128 // RFC 8467 recommended query block size
 )
 
 // ErrNotFound reports that the name has no A/AAAA records.
 var ErrNotFound = errors.New("resolver: no such host")
 
-// DoT is a caching DNS-over-TLS resolver.
-type DoT struct {
-	servers  []string // "ip:port"
-	tlsCfg   *tls.Config
-	fallback Resolver // used when every DoT server is unreachable; nil = fail
-	log      *slog.Logger
+// endpoint is one way to reach one server.
+type endpoint struct {
+	addr string          // "ip:port"
+	name string          // on the server's certificate
+	doh  *http.Transport // nil: DNS over TLS
+}
+
+func (e *endpoint) String() string {
+	if e.doh != nil {
+		return e.name + " (DNS over HTTPS, " + e.addr + ")"
+	}
+	return e.name + " (DNS over TLS, " + e.addr + ")"
+}
+
+// Encrypted is a caching resolver that uses only encrypted DNS.
+type Encrypted struct {
+	endpoints []*endpoint
+	tlsCfg    *tls.Config
+	log       *slog.Logger
+
+	// While now < stickyUntil lookups start at endpoint sticky.
+	stickyMu    sync.Mutex
+	sticky      int
+	stickyUntil time.Time
 
 	idleMu sync.Mutex
 	idle   []*tls.Conn
@@ -84,7 +120,6 @@ type DoT struct {
 	flights  map[string]*flight
 
 	lastWarn atomic.Int64
-	dial     func(ctx context.Context, addr string) (net.Conn, error) // test hook
 }
 
 type cacheEntry struct {
@@ -99,49 +134,84 @@ type flight struct {
 	err   error
 }
 
-// NewDoT returns a DoT resolver. servers are "ip" or "ip:port" (port 853 by
-// default); serverName is the name the resolver's certificate must match.
-// fallback (may be nil) is consulted only when no DoT server can be reached.
-func NewDoT(servers []string, serverName string, fallback Resolver, log *slog.Logger) (*DoT, error) {
+// New returns a resolver for servers, or for DefaultServers if there are
+// none. A server is written "IP#name" or "IP:port#name", where name is the
+// name on its certificate. Without a port it is asked over DNS over TLS on
+// port 853 and over DNS over HTTPS (path /dns-query) on port 443; with a port,
+// only over DNS over TLS on that port.
+//
+// Consecutive attempts differ in both server and transport where possible, so
+// neither one operator that is down nor one blocked port affects two in a row.
+func New(servers []string, log *slog.Logger) (*Encrypted, error) {
 	if len(servers) == 0 {
-		return nil, errors.New("resolver: no DoT servers configured")
-	}
-	if serverName == "" {
-		return nil, errors.New("resolver: dns_tls_name is required to authenticate the DoT server")
-	}
-	norm := make([]string, 0, len(servers))
-	for _, s := range servers {
-		if _, _, err := net.SplitHostPort(s); err != nil {
-			s = net.JoinHostPort(strings.Trim(s, "[]"), "853")
-		}
-		host, _, _ := net.SplitHostPort(s)
-		if _, err := netip.ParseAddr(host); err != nil {
-			// An IP is required: resolving the resolver would leak the
-			// first query in plaintext and create a bootstrap loop.
-			return nil, fmt.Errorf("resolver: DoT server %q must be an IP address", s)
-		}
-		norm = append(norm, s)
+		servers = DefaultServers
 	}
 	if log == nil {
-		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+		log = slog.New(slog.DiscardHandler)
 	}
-	d := &DoT{
-		servers: norm,
-		tlsCfg: &tls.Config{
-			ServerName: serverName,
-			MinVersion: tls.VersionTLS12,
-		},
-		fallback: fallback,
-		log:      log,
-		cache:    make(map[string]cacheEntry),
-		flights:  make(map[string]*flight),
+	d := &Encrypted{
+		tlsCfg:  &tls.Config{MinVersion: tls.VersionTLS12},
+		log:     log,
+		cache:   make(map[string]cacheEntry),
+		flights: make(map[string]*flight),
 	}
-	d.dial = d.dialTLS
+	var byServer [][]*endpoint
+	for _, s := range servers {
+		addr, name, _ := strings.Cut(s, "#")
+		if name == "" {
+			return nil, fmt.Errorf("resolver: DNS server %q needs the name on its certificate, for example %q", s, DefaultServers[0])
+		}
+		// An IP is required: resolving the resolver would leak the first
+		// query in plaintext and create a bootstrap loop.
+		if ap, err := netip.ParseAddrPort(addr); err == nil {
+			byServer = append(byServer, []*endpoint{{addr: ap.String(), name: name}})
+			continue
+		}
+		ip, err := netip.ParseAddr(strings.Trim(addr, "[]"))
+		if err != nil {
+			return nil, fmt.Errorf("resolver: DNS server %q must be an IP address", s)
+		}
+		byServer = append(byServer, []*endpoint{
+			{addr: netip.AddrPortFrom(ip, 853).String(), name: name},
+			d.dohEndpoint(netip.AddrPortFrom(ip, 443).String(), name),
+		})
+	}
+	for round := range 2 {
+		for i, eps := range byServer {
+			if round < len(eps) {
+				d.endpoints = append(d.endpoints, eps[(i+round)%len(eps)])
+			}
+		}
+	}
 	return d, nil
 }
 
+func (d *Encrypted) dohEndpoint(addr, name string) *endpoint {
+	return &endpoint{addr: addr, name: name, doh: &http.Transport{
+		Proxy: nil, // never through a proxy from the environment
+		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return d.dial(ctx, addr, name, "h2", "http/1.1")
+		},
+		ForceAttemptHTTP2:   true,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     30 * time.Second,
+	}}
+}
+
+// Check asks for a name that always exists and reports which endpoint
+// answered, or why none did.
+func (d *Encrypted) Check() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), lookupTO)
+	defer cancel()
+	a, err := d.query(ctx, "example.com", dnsmessage.TypeA)
+	if err != nil {
+		return "", err
+	}
+	return d.endpoints[a.ep].String(), nil
+}
+
 // LookupNetIP implements Resolver.
-func (d *DoT) LookupNetIP(ctx context.Context, host string) ([]netip.Addr, error) {
+func (d *Encrypted) LookupNetIP(ctx context.Context, host string) ([]netip.Addr, error) {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return []netip.Addr{ip.Unmap()}, nil
@@ -177,38 +247,41 @@ func (d *DoT) LookupNetIP(ctx context.Context, host string) ([]netip.Addr, error
 	d.flights[host] = f
 	d.flightMu.Unlock()
 
-	f.addrs, f.err = d.resolve(host)
-
-	d.flightMu.Lock()
-	delete(d.flights, host)
-	d.flightMu.Unlock()
-	close(f.done)
-
-	return f.addrs, f.err
+	// In a goroutine of its own, so that this caller can give up like any
+	// other while the lookup goes on for the rest.
+	go func() {
+		f.addrs, f.err = d.resolve(host)
+		d.flightMu.Lock()
+		delete(d.flights, host)
+		d.flightMu.Unlock()
+		close(f.done)
+	}()
+	select {
+	case <-f.done:
+		return f.addrs, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // resolve queries A and AAAA in parallel and caches the result. It uses its
 // own timeout rather than the caller's context so one impatient caller does
 // not fail a lookup that other callers are waiting on.
-func (d *DoT) resolve(host string) ([]netip.Addr, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*exchangeTO)
+func (d *Encrypted) resolve(host string) ([]netip.Addr, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), lookupTO)
 	defer cancel()
 
-	type res struct {
-		addrs []netip.Addr
-		ttl   time.Duration
-		nx    bool
-		err   error
-	}
-	ch := make(chan res, 2)
+	ch := make(chan answer, 2)
 	for _, qt := range []dnsmessage.Type{dnsmessage.TypeAAAA, dnsmessage.TypeA} {
 		go func(qt dnsmessage.Type) {
-			a, ttl, nx, err := d.query(ctx, host, qt)
-			ch <- res{a, ttl, nx, err}
+			a, err := d.query(ctx, host, qt)
+			a.err = err
+			ch <- a
 		}(qt)
 	}
 	var addrs []netip.Addr
 	ttl := maxTTL
+	nx := false
 	var errs []error
 	for i := 0; i < 2; i++ {
 		r := <-ch
@@ -216,19 +289,19 @@ func (d *DoT) resolve(host string) ([]netip.Addr, error) {
 			errs = append(errs, r.err)
 			continue
 		}
+		nx = nx || r.nx
 		addrs = append(addrs, r.addrs...)
 		if len(r.addrs) > 0 && r.ttl < ttl {
 			ttl = r.ttl
 		}
 	}
 
-	if len(addrs) == 0 && len(errs) > 0 {
-		// Transport failure: no answer at all from any DoT server.
-		if d.fallback != nil {
-			d.warn("DoT resolver unreachable; falling back to the system resolver for this lookup", errors.Join(errs...))
-			return d.fallback.LookupNetIP(ctx, host)
-		}
-		return nil, fmt.Errorf("resolver: %w", errors.Join(errs...))
+	// NXDOMAIN covers every record type, so one such answer settles the
+	// lookup even if the other query failed.
+	if len(addrs) == 0 && len(errs) > 0 && !nx {
+		err := errors.Join(errs...)
+		d.warn("no encrypted DNS server answered; the connection is refused rather than looked up in plaintext", err)
+		return nil, fmt.Errorf("resolver: %w", err)
 	}
 
 	var err error
@@ -236,6 +309,10 @@ func (d *DoT) resolve(host string) ([]netip.Addr, error) {
 	if len(addrs) == 0 {
 		err = ErrNotFound
 		expires = time.Now().Add(negativeTTL)
+	} else if len(errs) > 0 {
+		// Only one address family answered: good enough for now, but ask
+		// again soon (a host without IPv6 cannot use an AAAA-only result).
+		expires = time.Now().Add(min(clampTTL(ttl), negativeTTL))
 	}
 	d.store(host, cacheEntry{addrs: addrs, err: err, expires: expires})
 	return addrs, err
@@ -251,7 +328,7 @@ func clampTTL(t time.Duration) time.Duration {
 	return t
 }
 
-func (d *DoT) store(host string, e cacheEntry) {
+func (d *Encrypted) store(host string, e cacheEntry) {
 	d.cacheMu.Lock()
 	defer d.cacheMu.Unlock()
 	if len(d.cache) >= maxCache {
@@ -272,98 +349,212 @@ func (d *DoT) store(host string, e cacheEntry) {
 	d.cache[host] = e
 }
 
-func (d *DoT) warn(msg string, err error) {
+func (d *Encrypted) warn(msg string, err error) {
 	now := time.Now().Unix()
 	if last := d.lastWarn.Load(); now-last >= 60 && d.lastWarn.CompareAndSwap(last, now) {
 		d.log.Warn(msg, "err", err)
 	}
 }
 
-// query performs one question, trying each server in turn.
-func (d *DoT) query(ctx context.Context, host string, qt dnsmessage.Type) ([]netip.Addr, time.Duration, bool, error) {
-	name, err := dnsmessage.NewName(host + ".")
-	if err != nil {
-		return nil, 0, false, ErrNotFound
+// first returns the endpoint to start with.
+func (d *Encrypted) first() int {
+	d.stickyMu.Lock()
+	defer d.stickyMu.Unlock()
+	if time.Now().Before(d.stickyUntil) {
+		return d.sticky
 	}
-	var lastErr error
-	for _, server := range d.servers {
-		for attempt := 0; attempt < 2; attempt++ {
-			// attempt 0 may reuse a pooled connection the server has
-			// already closed; attempt 1 always dials fresh.
-			addrs, ttl, nx, err := d.exchange(ctx, server, name, qt, attempt == 0)
-			if err == nil {
-				return addrs, ttl, nx, nil
-			}
-			lastErr = err
-			if ctx.Err() != nil {
-				return nil, 0, false, ctx.Err()
-			}
-		}
-	}
-	return nil, 0, false, lastErr
+	return 0
 }
 
-func (d *DoT) exchange(ctx context.Context, server string, name dnsmessage.Name, qt dnsmessage.Type, reuse bool) ([]netip.Addr, time.Duration, bool, error) {
-	var conn *tls.Conn
-	if reuse {
-		conn = d.getIdle(server)
+func (d *Encrypted) stick(i int) {
+	d.stickyMu.Lock()
+	d.sticky, d.stickyUntil = i, time.Now().Add(stickyTime)
+	d.stickyMu.Unlock()
+}
+
+// rcodeError is an answer that reports a failure, such as SERVFAIL.
+type rcodeError struct{ code dnsmessage.RCode }
+
+func (e rcodeError) Error() string { return "resolver: DNS server returned " + e.code.String() }
+
+// answer is the result of asking one endpoint.
+type answer struct {
+	order int // position in which the endpoint was asked
+	ep    int // index of the endpoint
+	addrs []netip.Addr
+	ttl   time.Duration
+	nx    bool
+	err   error
+}
+
+// query performs one question. The endpoints are asked one after another: the
+// next one as soon as the last has failed, or after hedgeDelay while the
+// earlier ones may still answer. An endpoint that accepts queries and never
+// answers therefore costs hedgeDelay, not the time of all those behind it.
+// Normally a name goes to one operator only.
+func (d *Encrypted) query(ctx context.Context, host string, qt dnsmessage.Type) (answer, error) {
+	name, err := dnsmessage.NewName(host + ".")
+	if err != nil {
+		return answer{}, ErrNotFound
 	}
-	if conn == nil {
-		c, err := d.dial(ctx, server)
-		if err != nil {
-			return nil, 0, false, err
+	ctx, cancel := context.WithCancel(ctx) // ends the attempts still running
+	defer cancel()
+
+	total := len(d.endpoints)
+	start := d.first()
+	answers := make(chan answer, total)
+	refused := map[string]bool{} // servers that answered with a failure
+	next, asked, pending := 0, 0, 0
+	unanswered := 0 // endpoints that could not be asked
+	first := answer{order: total}
+	ask := func() {
+		for ; next < total && ctx.Err() == nil; next++ {
+			i := (start + next) % total
+			if refused[d.endpoints[i].name] {
+				continue // the same server would say the same again
+			}
+			order := asked
+			go func() { answers <- d.ask(ctx, order, i, name, qt) }()
+			next, asked, pending = next+1, asked+1, pending+1
+			return
 		}
-		tc, ok := c.(*tls.Conn)
-		if !ok {
-			c.Close()
-			return nil, 0, false, errors.New("resolver: dial returned non-TLS conn")
-		}
-		conn = tc
 	}
 
+	ask()
+	hedge := time.NewTicker(hedgeDelay)
+	defer hedge.Stop()
+	for pending > 0 {
+		select {
+		case <-hedge.C:
+			ask()
+		case a := <-answers:
+			pending--
+			if a.err == nil {
+				if a.ep != start && unanswered+pending > 0 {
+					d.stick(a.ep)
+				}
+				return a, nil
+			}
+			// Report the failure of the endpoint asked first: the last ones
+			// are usually IPv6 servers on a host without IPv6.
+			if a.order < first.order {
+				first = a
+			}
+			if errors.As(a.err, new(rcodeError)) {
+				refused[d.endpoints[a.ep].name] = true
+			} else {
+				unanswered++
+			}
+			ask()
+			hedge.Reset(hedgeDelay)
+		}
+	}
+	return answer{}, fmt.Errorf("%s: %w (%d of %d ways to ask tried)", d.endpoints[first.ep], first.err, asked, total)
+}
+
+func (d *Encrypted) ask(ctx context.Context, order, ep int, name dnsmessage.Name, qt dnsmessage.Type) answer {
+	a := answer{order: order, ep: ep}
 	id, query, err := buildQuery(name, qt)
 	if err != nil {
-		conn.Close()
-		return nil, 0, false, err
+		a.err = err
+		return a
 	}
-	deadline := time.Now().Add(exchangeTO)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
+	ctx, cancel := context.WithTimeout(ctx, exchangeTO)
+	defer cancel()
+	exchange := d.exchangeDoT
+	if d.endpoints[ep].doh != nil {
+		exchange = exchangeDoH
 	}
-	_ = conn.SetDeadline(deadline)
+	resp, err := exchange(ctx, d.endpoints[ep], query)
+	if err != nil {
+		a.err = err
+		return a
+	}
+	a.addrs, a.ttl, a.nx, a.err = parseResponse(resp, id, name, qt)
+	return a
+}
 
-	if _, err := conn.Write(query); err != nil {
+// exchangeDoT sends a length-prefixed query over DNS over TLS.
+func (d *Encrypted) exchangeDoT(ctx context.Context, ep *endpoint, query []byte) ([]byte, error) {
+	for {
+		conn := d.getIdle(ep.addr)
+		reused := conn != nil
+		if !reused {
+			var err error
+			if conn, err = d.dial(ctx, ep.addr, ep.name); err != nil {
+				return nil, err
+			}
+		}
+		resp, err := roundTrip(ctx, conn, query)
+		if err == nil {
+			d.putIdle(conn)
+			return resp, nil
+		}
 		conn.Close()
-		return nil, 0, false, err
+		if !reused || ctx.Err() != nil {
+			return nil, err
+		}
+		// The server had closed the pooled connection: try another.
+	}
+}
+
+func roundTrip(ctx context.Context, conn net.Conn, query []byte) ([]byte, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	// Another endpoint may answer first: do not wait for the deadline then.
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
+	if _, err := conn.Write(query); err != nil {
+		return nil, err
 	}
 	var lenBuf [2]byte
 	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-		conn.Close()
-		return nil, 0, false, err
+		return nil, err
 	}
 	resp := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
 	if _, err := io.ReadFull(conn, resp); err != nil {
-		conn.Close()
-		return nil, 0, false, err
+		return nil, err
 	}
-	_ = conn.SetDeadline(time.Time{})
+	if !stop() {
+		return nil, ctx.Err() // the deadline has been or is being changed
+	}
+	return resp, conn.SetDeadline(time.Time{})
+}
 
-	addrs, ttl, nx, err := parseResponse(resp, id, name, qt)
+// exchangeDoH sends the query over DNS over HTTPS.
+func exchangeDoH(ctx context.Context, ep *endpoint, query []byte) ([]byte, error) {
+	const mediaType = "application/dns-message"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+ep.name+"/dns-query", bytes.NewReader(query[2:]))
 	if err != nil {
-		conn.Close()
-		return nil, 0, false, err
+		return nil, err
 	}
-	d.putIdle(conn)
-	return addrs, ttl, nx, nil
+	req.Header.Set("Content-Type", mediaType)
+	req.Header.Set("Accept", mediaType)
+	req.Header.Set("User-Agent", "") // sends none
+	resp, err := ep.doh.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("resolver: HTTP status %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 65535))
 }
 
-func (d *DoT) dialTLS(ctx context.Context, server string) (net.Conn, error) {
-	dl := &net.Dialer{Timeout: exchangeTO}
+func (d *Encrypted) dial(ctx context.Context, addr, name string, protos ...string) (*tls.Conn, error) {
 	cfg := d.tlsCfg.Clone()
-	return (&tls.Dialer{NetDialer: dl, Config: cfg}).DialContext(ctx, "tcp", server)
+	cfg.ServerName, cfg.NextProtos = name, protos
+	// tls.Dialer applies the timeout to the TLS handshake as well.
+	c, err := (&tls.Dialer{NetDialer: &net.Dialer{Timeout: connectTO}, Config: cfg}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return c.(*tls.Conn), nil
 }
 
-func (d *DoT) getIdle(server string) *tls.Conn {
+func (d *Encrypted) getIdle(server string) *tls.Conn {
 	d.idleMu.Lock()
 	defer d.idleMu.Unlock()
 	for i := len(d.idle) - 1; i >= 0; i-- {
@@ -376,7 +567,7 @@ func (d *DoT) getIdle(server string) *tls.Conn {
 	return nil
 }
 
-func (d *DoT) putIdle(c *tls.Conn) {
+func (d *Encrypted) putIdle(c *tls.Conn) {
 	d.idleMu.Lock()
 	defer d.idleMu.Unlock()
 	if len(d.idle) >= maxIdleConns {
@@ -387,13 +578,18 @@ func (d *DoT) putIdle(c *tls.Conn) {
 }
 
 // Close releases pooled connections.
-func (d *DoT) Close() {
+func (d *Encrypted) Close() {
 	d.idleMu.Lock()
 	defer d.idleMu.Unlock()
 	for _, c := range d.idle {
 		c.Close()
 	}
 	d.idle = nil
+	for _, ep := range d.endpoints {
+		if ep.doh != nil {
+			ep.doh.CloseIdleConnections()
+		}
+	}
 }
 
 // buildQuery returns a length-prefixed DNS query with EDNS(0) padding.
@@ -464,7 +660,7 @@ func parseResponse(resp []byte, id uint16, name dnsmessage.Name, qt dnsmessage.T
 	case dnsmessage.RCodeNameError:
 		return nil, negativeTTL, true, nil
 	default:
-		return nil, 0, false, fmt.Errorf("resolver: DNS server returned %v", h.RCode)
+		return nil, 0, false, rcodeError{h.RCode}
 	}
 
 	var addrs []netip.Addr

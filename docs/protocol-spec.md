@@ -167,9 +167,27 @@ response. Phantom pads:
 Shaping applies to `CONNECT` streams of native sessions: smux version 2
 streams and HTTP/3 `CONNECT` streams. It does not apply to `UDP ASSOCIATE`,
 to trojan-go mux (smux version 1), to sing-mux or to plain Trojan
-connections, whose clients do not know it.
+connections, whose clients do not know it; see
+[Padding for Trojan Clients](#padding-for-trojan-clients).
+
+### End of a Stream
+
+An smux FIN means that the sender has finished sending; it may still be
+reading. An endpoint that closes a stream for good before it has read the
+peer's FIN should therefore also send a window update (UPD) for that stream
+whose `consumed` value is 2^30 above the number of bytes it has received.
+That is more than the peer can have sent, so its smux implementation fails
+further writes to the stream instead of waiting for a window that will never
+open. The session is not affected, and a peer that no longer knows the stream
+ignores the frame. HTTP/3 streams use `STOP_SENDING` for the same purpose.
+
+On smux version 1 (Trojan clients) FIN always means that the client has
+closed the stream: their implementations have no half-close.
 
 ### Trojan Request Header (compatibility)
+
+> Temporary; may be removed at any time. New clients should implement the
+> native protocol.
 
 A `trojan://` client sends this once, as the first bytes of the TLS
 connection, which then carries a single proxied connection:
@@ -184,6 +202,21 @@ Servers also accept the multiplexing of common Trojan clients on top of it:
 trojan-go's (`CMD 0x7F`, as the Session Header) and sing-mux (sing-box,
 mihomo: `CONNECT` to `sp.mux.sing-box.arpa:444`, protocols `smux` and
 `h2mux`, with or without padding).
+
+### Padding for Trojan Clients
+
+Trojan clients know no stream shaping, but the server can hide the size of
+its first answer (8–64 KB in total, as in the table above) in ways every
+client already discards:
+
+| Connection | Padding |
+|:---|:---|
+| Plain Trojan `CONNECT` | zero padding inside the first TLS records (RFC 8446, section 5.4), at most one full record each; TLS 1.3 only |
+| smux (trojan-go mux, sing-mux) | a data frame for stream 0, which never exists; also after the second and third write (0–1200 bytes) |
+| `h2mux` | a `Padding` field in the response header, which waits up to 1 s for the first data and leaves together with it |
+
+UDP is not padded. What the client sends cannot be changed from the server.
+Over WebSocket, plain Trojan connections are not padded.
 
 ### CMD Values
 

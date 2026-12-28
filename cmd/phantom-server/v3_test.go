@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -263,25 +264,34 @@ func TestV3SingMuxH2(t *testing.T) {
 		singRoundTrip(t, h, func() net.Conn {
 			pr, pw := io.Pipe()
 			req, _ := http.NewRequestWithContext(context.Background(), http.MethodConnect, "http://localhost", pr)
-			resp, err := tr.RoundTrip(req)
-			if err != nil || resp.StatusCode != 200 {
-				t.Errorf("h2mux open: %v %v", resp, err)
-				return nil
-			}
-			return &h2ClientStream{r: resp.Body, w: pw}
+			// Like sing-mux: the stream can be written to at once, the
+			// response is awaited by the first Read.
+			st := &h2ClientStream{w: pw, ready: make(chan struct{})}
+			go func() {
+				defer close(st.ready)
+				resp, err := tr.RoundTrip(req)
+				if err != nil || resp.StatusCode != 200 {
+					t.Errorf("h2mux open: %v %v", resp, err)
+					st.r = io.NopCloser(strings.NewReader(""))
+					return
+				}
+				st.r = resp.Body
+			}()
+			return st
 		})
 		tr.CloseIdleConnections()
 	}
 }
 
 type h2ClientStream struct {
-	r io.ReadCloser
-	w *io.PipeWriter
+	r     io.ReadCloser // valid once ready is closed
+	w     *io.PipeWriter
+	ready chan struct{}
 }
 
-func (s *h2ClientStream) Read(b []byte) (int, error)       { return s.r.Read(b) }
+func (s *h2ClientStream) Read(b []byte) (int, error)       { <-s.ready; return s.r.Read(b) }
 func (s *h2ClientStream) Write(b []byte) (int, error)      { return s.w.Write(b) }
-func (s *h2ClientStream) Close() error                     { s.w.Close(); return s.r.Close() }
+func (s *h2ClientStream) Close() error                     { s.w.Close(); <-s.ready; return s.r.Close() }
 func (s *h2ClientStream) LocalAddr() net.Addr              { return nil }
 func (s *h2ClientStream) RemoteAddr() net.Addr             { return nil }
 func (s *h2ClientStream) SetDeadline(time.Time) error      { return nil }
@@ -369,5 +379,156 @@ func TestV3PaddingConnRoundTrip(t *testing.T) {
 	got, _ := io.ReadAll(pb)
 	if !bytes.Equal(got, want.Bytes()) {
 		t.Fatalf("padding round trip: %d bytes, want %d", len(got), want.Len())
+	}
+}
+
+// countConn counts the bytes received.
+type countConn struct {
+	net.Conn
+	n *atomic.Int64
+}
+
+func (c *countConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+// The first answer of every Trojan stream is as large as a web response,
+// whatever the website sent, and the client sees none of the padding.
+func TestTrojanFirstAnswerPadded(t *testing.T) {
+	h := startServer(t, 1000)
+	const msg = "a small answer"
+	h2 := func(c net.Conn) net.Conn {
+		var protocols http.Protocols
+		protocols.SetUnencryptedHTTP2(true)
+		tr := &http.Transport{Protocols: &protocols, DialContext: func(context.Context, string, string) (net.Conn, error) { return c, nil }}
+		pr, pw := io.Pipe()
+		req, _ := http.NewRequest(http.MethodConnect, "http://localhost", pr)
+		st := &h2ClientStream{w: pw, ready: make(chan struct{})}
+		go func() {
+			defer close(st.ready)
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Error(err)
+				st.r = io.NopCloser(strings.NewReader(""))
+				return
+			}
+			st.r = resp.Body
+		}()
+		return st
+	}
+	mux := func(c net.Conn) net.Conn {
+		cfg := smux.DefaultConfig()
+		cfg.KeepAliveDisabled = true
+		sess, err := smux.Client(c, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := sess.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	sing := func(proto byte) []byte { return append(header(testPassword, singMuxDomain, 444), 0, proto) }
+	for _, tc := range []struct {
+		name  string
+		hello []byte                  // starts the connection
+		open  func(net.Conn) net.Conn // nil: the connection is the stream
+		req   []byte                  // starts the stream
+		want  string
+	}{
+		{"plain", nil, nil, header(testPassword, "127.0.0.1", h.echoPort), msg},
+		{"trojan-go mux", header(testPassword, protocol.MuxAddress.Host, 0), mux, request("127.0.0.1", h.echoPort), msg},
+		{"sing-mux smux", sing(singProtoSmux), mux, singStreamRequest(0, "127.0.0.1", h.echoPort), "\x00" + msg},
+		{"sing-mux h2mux", sing(singProtoH2), h2, singStreamRequest(0, "127.0.0.1", h.echoPort), "\x00" + msg},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := net.Dial("tcp", h.addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			var got atomic.Int64
+			c := tls.Client(&countConn{raw, &got}, h.tlsCli)
+			if err := c.Handshake(); err != nil {
+				t.Fatal(err)
+			}
+			c.Write(tc.hello)
+			st := net.Conn(c)
+			if tc.open != nil {
+				st = tc.open(c)
+			}
+			st.Write(append(tc.req, msg...))
+			b := make([]byte, len(tc.want))
+			if _, err := io.ReadFull(st, b); err != nil || string(b) != tc.want {
+				t.Fatalf("got %q, %v", b, err)
+			}
+			// The rest of the padding may still be under way.
+			for i := 0; i < 100 && got.Load() < 7000; i++ {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if n := got.Load(); n < 7000 {
+				t.Errorf("only %d bytes on the wire", n)
+			}
+		})
+	}
+}
+
+// A client that waits for the response before it sends its request is not
+// left waiting for data that cannot come.
+func TestSingMuxH2HeaderWithoutData(t *testing.T) {
+	h := startServer(t, 1000)
+	var protocols http.Protocols
+	protocols.SetUnencryptedHTTP2(true)
+	tr := &http.Transport{Protocols: &protocols, DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return singDial(t, h, 0, singProtoH2, false), nil
+	}}
+	defer tr.CloseIdleConnections()
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodConnect, "http://localhost", pr)
+	resp, err := tr.RoundTrip(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("%v %v", resp, err)
+	}
+	resp.Body.Close()
+}
+
+// UDP is not padded: every DNS query would cost a web page's worth of data.
+func TestTrojanMuxUDPNotPadded(t *testing.T) {
+	h := startServer(t, 1000)
+	udpPort := echoUDP(t)
+	raw, err := net.Dial("tcp", h.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got atomic.Int64
+	c := tls.Client(&countConn{raw, &got}, h.tlsCli)
+	defer c.Close()
+	c.Write(append(header(testPassword, singMuxDomain, 444), 0, singProtoSmux))
+	cfg := smux.DefaultConfig()
+	cfg.KeepAliveDisabled = true
+	sess, err := smux.Client(c, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	st, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetDeadline(time.Now().Add(3 * time.Second))
+	st.Write(append(singStreamRequest(singFlagUDP, "127.0.0.1", udpPort), 0, 4, 'p', 'i', 'n', 'g'))
+	b := make([]byte, 7) // status, length, payload
+	if _, err := io.ReadFull(st, b); err != nil || string(b[3:]) != "ping" {
+		t.Fatalf("%q %v", b, err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := got.Load(); n > 4000 {
+		t.Errorf("%d bytes on the wire for one datagram", n)
 	}
 }

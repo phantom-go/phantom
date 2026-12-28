@@ -52,12 +52,17 @@ type CoalesceConn struct {
 	buf    []byte
 	timer  *time.Timer // reused; armed while buf holds data
 	armed  bool
+	delay  time.Duration
 	err    error
 	closed bool
 }
 
 // NewCoalesceConn wraps c.
-func NewCoalesceConn(c net.Conn) *CoalesceConn { return &CoalesceConn{Conn: c} }
+func NewCoalesceConn(c net.Conn) *CoalesceConn { return newCoalesceConn(c, coalesceDelay) }
+
+func newCoalesceConn(c net.Conn, delay time.Duration) *CoalesceConn {
+	return &CoalesceConn{Conn: c, delay: delay}
+}
 
 func (c *CoalesceConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
@@ -113,9 +118,9 @@ func (c *CoalesceConn) armLocked() {
 	}
 	c.armed = true
 	if c.timer == nil {
-		c.timer = time.AfterFunc(coalesceDelay, c.flushTimer)
+		c.timer = time.AfterFunc(c.delay, c.flushTimer)
 	} else {
-		c.timer.Reset(coalesceDelay)
+		c.timer.Reset(c.delay)
 	}
 }
 
