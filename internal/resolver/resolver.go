@@ -40,6 +40,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,12 +71,18 @@ const (
 	negativeTTL  = 15 * time.Second
 	maxCache     = 8192
 	maxIdleConns = 4
-	connectTO    = 2 * time.Second // TCP + TLS handshake with a server
-	exchangeTO   = 5 * time.Second // connecting (if needed) and one query
+	idleTime     = 30 * time.Second // an unused connection is kept this long
+	connectTO    = 2 * time.Second  // TCP + TLS handshake with a server
+	exchangeTO   = 5 * time.Second  // connecting (if needed) and one query
 	lookupTO     = 10 * time.Second
 	// hedgeDelay is how long an endpoint is waited for before the next one
 	// is asked as well.
 	hedgeDelay = 1500 * time.Millisecond
+	// Once one address family is known, the other is waited for this long:
+	// briefly for IPv6, longer for IPv4, which few hosts can do without.
+	// (Some name servers do not answer AAAA queries at all.)
+	waitForIPv6 = 250 * time.Millisecond
+	waitForIPv4 = 2 * hedgeDelay
 	// stickyTime is how long lookups start with the endpoint that worked
 	// after an earlier one gave no answer.
 	stickyTime   = 10 * time.Minute
@@ -84,6 +91,8 @@ const (
 
 // ErrNotFound reports that the name has no A/AAAA records.
 var ErrNotFound = errors.New("resolver: no such host")
+
+var errNotAwaited = errors.New("resolver: the other address family sufficed")
 
 // endpoint is one way to reach one server.
 type endpoint struct {
@@ -102,6 +111,7 @@ func (e *endpoint) String() string {
 // Encrypted is a caching resolver that uses only encrypted DNS.
 type Encrypted struct {
 	endpoints []*endpoint
+	turns     [][]int // turns[i]: the order of a lookup that starts with i
 	tlsCfg    *tls.Config
 	log       *slog.Logger
 
@@ -111,7 +121,7 @@ type Encrypted struct {
 	stickyUntil time.Time
 
 	idleMu sync.Mutex
-	idle   []*tls.Conn
+	idle   []idleConn
 
 	cacheMu sync.Mutex
 	cache   map[string]cacheEntry
@@ -120,6 +130,11 @@ type Encrypted struct {
 	flights  map[string]*flight
 
 	lastWarn atomic.Int64
+}
+
+type idleConn struct {
+	*tls.Conn
+	until time.Time
 }
 
 type cacheEntry struct {
@@ -140,8 +155,10 @@ type flight struct {
 // port 853 and over DNS over HTTPS (path /dns-query) on port 443; with a port,
 // only over DNS over TLS on that port.
 //
-// Consecutive attempts differ in both server and transport where possible, so
-// neither one operator that is down nor one blocked port affects two in a row.
+// Servers with the same name count as one operator. The operators take turns,
+// however many addresses each has and whichever of them a lookup starts with,
+// also after some have refused to answer. The transports alternate where the
+// list allows it, except that skipping a refusal can put two alike in a row.
 func New(servers []string, log *slog.Logger) (*Encrypted, error) {
 	if len(servers) == 0 {
 		servers = DefaultServers
@@ -155,7 +172,7 @@ func New(servers []string, log *slog.Logger) (*Encrypted, error) {
 		cache:   make(map[string]cacheEntry),
 		flights: make(map[string]*flight),
 	}
-	var byServer [][]*endpoint
+	var eps []*endpoint
 	for _, s := range servers {
 		addr, name, _ := strings.Cut(s, "#")
 		if name == "" {
@@ -163,27 +180,66 @@ func New(servers []string, log *slog.Logger) (*Encrypted, error) {
 		}
 		// An IP is required: resolving the resolver would leak the first
 		// query in plaintext and create a bootstrap loop.
-		if ap, err := netip.ParseAddrPort(addr); err == nil {
-			byServer = append(byServer, []*endpoint{{addr: ap.String(), name: name}})
-			continue
+		ap, err := netip.ParseAddrPort(addr)
+		onlyDoT := err == nil
+		if !onlyDoT {
+			ip, err := netip.ParseAddr(strings.Trim(addr, "[]"))
+			if err != nil {
+				return nil, fmt.Errorf("resolver: DNS server %q must be an IP address", s)
+			}
+			ap = netip.AddrPortFrom(ip, 853)
 		}
-		ip, err := netip.ParseAddr(strings.Trim(addr, "[]"))
-		if err != nil {
-			return nil, fmt.Errorf("resolver: DNS server %q must be an IP address", s)
+		eps = append(eps, &endpoint{addr: ap.String(), name: name})
+		if !onlyDoT {
+			eps = append(eps, d.dohEndpoint(netip.AddrPortFrom(ap.Addr(), 443).String(), name))
 		}
-		byServer = append(byServer, []*endpoint{
-			{addr: netip.AddrPortFrom(ip, 853).String(), name: name},
-			d.dohEndpoint(netip.AddrPortFrom(ip, 443).String(), name),
-		})
 	}
-	for round := range 2 {
-		for i, eps := range byServer {
-			if round < len(eps) {
-				d.endpoints = append(d.endpoints, eps[(i+round)%len(eps)])
+	d.use(eps)
+	return d, nil
+}
+
+// use sets the endpoints and the order in which lookups ask them.
+func (d *Encrypted) use(eps []*endpoint) {
+	d.endpoints, d.turns = eps, make([][]int, len(eps))
+	for i := range eps {
+		d.turns[i] = takeTurns(eps, i)
+	}
+}
+
+// takeTurns returns the order in which a lookup starting with eps[first] asks
+// the endpoints: each time the next operator that has one left, over the
+// transport not used just before if it can.
+func takeTurns(eps []*endpoint, first int) []int {
+	var operators []string
+	for _, e := range eps {
+		if !slices.Contains(operators, e.name) {
+			operators = append(operators, e.name)
+		}
+	}
+	order, used := []int{first}, make([]bool, len(eps))
+	used[first] = true
+	for len(order) < len(eps) {
+		last := eps[order[len(order)-1]]
+		at, next := slices.Index(operators, last.name), -1
+		for i := 1; next < 0; i++ { // ends with the last operator itself
+			name := operators[(at+i)%len(operators)]
+			for j, e := range eps {
+				if used[j] || e.name != name {
+					continue
+				}
+				alternates := (e.doh == nil) != (last.doh == nil)
+				if next < 0 || alternates {
+					next = j
+				}
+				if alternates {
+					break
+				}
 			}
 		}
+		used[next] = true
+		order = append(order, next)
 	}
-	return d, nil
+	return order
 }
 
 func (d *Encrypted) dohEndpoint(addr, name string) *endpoint {
@@ -194,7 +250,7 @@ func (d *Encrypted) dohEndpoint(addr, name string) *endpoint {
 		},
 		ForceAttemptHTTP2:   true,
 		MaxIdleConnsPerHost: 2,
-		IdleConnTimeout:     30 * time.Second,
+		IdleConnTimeout:     idleTime,
 	}}
 }
 
@@ -283,24 +339,35 @@ func (d *Encrypted) resolve(host string) ([]netip.Addr, error) {
 	ttl := maxTTL
 	nx := false
 	var errs []error
-	for i := 0; i < 2; i++ {
-		r := <-ch
+	var enough <-chan time.Time
+	// NXDOMAIN covers every record type, so one such answer settles the
+	// lookup whatever becomes of the other query.
+	for i := 0; i < 2 && !nx; i++ {
+		var r answer
+		select {
+		case r = <-ch:
+		case <-enough:
+			r.err = errNotAwaited
+		}
 		if r.err != nil {
 			errs = append(errs, r.err)
 			continue
 		}
-		nx = nx || r.nx
+		nx = r.nx
 		addrs = append(addrs, r.addrs...)
-		if len(r.addrs) > 0 && r.ttl < ttl {
-			ttl = r.ttl
+		if len(r.addrs) > 0 {
+			ttl = min(ttl, r.ttl)
+			wait := waitForIPv6
+			if r.addrs[0].Is6() {
+				wait = waitForIPv4
+			}
+			enough = time.After(wait)
 		}
 	}
 
-	// NXDOMAIN covers every record type, so one such answer settles the
-	// lookup even if the other query failed.
 	if len(addrs) == 0 && len(errs) > 0 && !nx {
 		err := errors.Join(errs...)
-		d.warn("no encrypted DNS server answered; the connection is refused rather than looked up in plaintext", err)
+		d.warn("encrypted DNS lookup failed without a usable address; the connection is refused rather than looked up in plaintext", err)
 		return nil, fmt.Errorf("resolver: %w", err)
 	}
 
@@ -391,7 +458,10 @@ type answer struct {
 // next one as soon as the last has failed, or after hedgeDelay while the
 // earlier ones may still answer. An endpoint that accepts queries and never
 // answers therefore costs hedgeDelay, not the time of all those behind it.
-// Normally a name goes to one operator only.
+//
+// Every operator asked learns the name, so no more are asked than needed:
+// normally one, and the one asked last always gets its full hedgeDelay. That
+// an earlier one fails late is no reason to go on to yet another.
 func (d *Encrypted) query(ctx context.Context, host string, qt dnsmessage.Type) (answer, error) {
 	name, err := dnsmessage.NewName(host + ".")
 	if err != nil {
@@ -402,6 +472,7 @@ func (d *Encrypted) query(ctx context.Context, host string, qt dnsmessage.Type) 
 
 	total := len(d.endpoints)
 	start := d.first()
+	order := d.turns[start]
 	answers := make(chan answer, total)
 	refused := map[string]bool{} // servers that answered with a failure
 	next, asked, pending := 0, 0, 0
@@ -409,12 +480,12 @@ func (d *Encrypted) query(ctx context.Context, host string, qt dnsmessage.Type) 
 	first := answer{order: total}
 	ask := func() {
 		for ; next < total && ctx.Err() == nil; next++ {
-			i := (start + next) % total
+			i := order[next]
 			if refused[d.endpoints[i].name] {
 				continue // the same server would say the same again
 			}
-			order := asked
-			go func() { answers <- d.ask(ctx, order, i, name, qt) }()
+			nth := asked
+			go func() { answers <- d.ask(ctx, nth, i, name, qt) }()
 			next, asked, pending = next+1, asked+1, pending+1
 			return
 		}
@@ -445,11 +516,13 @@ func (d *Encrypted) query(ctx context.Context, host string, qt dnsmessage.Type) 
 			} else {
 				unanswered++
 			}
-			ask()
-			hedge.Reset(hedgeDelay)
+			if a.order == asked-1 { // the one asked last
+				ask()
+				hedge.Reset(hedgeDelay)
+			}
 		}
 	}
-	return answer{}, fmt.Errorf("%s: %w (%d of %d ways to ask tried)", d.endpoints[first.ep], first.err, asked, total)
+	return answer{}, fmt.Errorf("%s: %w (attempts started: %d of %d)", d.endpoints[first.ep], first.err, asked, total)
 }
 
 func (d *Encrypted) ask(ctx context.Context, order, ep int, name dnsmessage.Name, qt dnsmessage.Type) answer {
@@ -557,12 +630,18 @@ func (d *Encrypted) dial(ctx context.Context, addr, name string, protos ...strin
 func (d *Encrypted) getIdle(server string) *tls.Conn {
 	d.idleMu.Lock()
 	defer d.idleMu.Unlock()
+	now := time.Now()
 	for i := len(d.idle) - 1; i >= 0; i-- {
 		c := d.idle[i]
-		if c.RemoteAddr().String() == server {
-			d.idle = append(d.idle[:i], d.idle[i+1:]...)
-			return c
+		old := !now.Before(c.until)
+		if !old && c.RemoteAddr().String() != server {
+			continue
 		}
+		d.idle = append(d.idle[:i], d.idle[i+1:]...)
+		if !old {
+			return c.Conn
+		}
+		c.Close()
 	}
 	return nil
 }
@@ -574,7 +653,7 @@ func (d *Encrypted) putIdle(c *tls.Conn) {
 		c.Close()
 		return
 	}
-	d.idle = append(d.idle, c)
+	d.idle = append(d.idle, idleConn{c, time.Now().Add(idleTime)})
 }
 
 // Close releases pooled connections.

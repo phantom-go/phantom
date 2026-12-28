@@ -10,13 +10,16 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,12 +37,14 @@ type testServer struct {
 	overHTTPS  atomic.Int32
 	badLen     atomic.Int32
 	delay      time.Duration // before every answer; set before the first query
+
+	silent, slow dnsmessage.Type // not answered, answered 100 ms later
 }
 
 func startServer(t *testing.T) *testServer {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "dns.test"},
-		DNSNames: []string{"dns.test"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+		DNSNames: []string{"dns.test", "other.test", "third.test"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	cert, _ := x509.ParseCertificate(der)
 	pool := x509.NewCertPool()
@@ -94,7 +99,9 @@ func (ts *testServer) serve(c net.Conn) {
 		if _, err := io.ReadFull(c, q); err != nil {
 			return
 		}
-		c.Write(ts.answer(q))
+		if a := ts.answer(q); a != nil {
+			c.Write(a)
+		}
 	}
 }
 
@@ -108,6 +115,12 @@ func (ts *testServer) answer(q []byte) []byte {
 	var p dnsmessage.Parser
 	h, _ := p.Start(q)
 	qq, _ := p.Question()
+	switch qq.Type {
+	case ts.silent:
+		return nil
+	case ts.slow:
+		time.Sleep(100 * time.Millisecond)
+	}
 	name := qq.Name.String()
 	rcode := dnsmessage.RCodeSuccess
 	switch {
@@ -195,7 +208,7 @@ func TestCoalescesConcurrentLookups(t *testing.T) {
 func TestDNSOverHTTPSWhenDoTBlocked(t *testing.T) {
 	ts := startServer(t)
 	d := newTestResolver(t, ts)
-	d.endpoints = []*endpoint{{addr: silentServer(t), name: "dns.test"}, d.dohEndpoint(ts.doh, "dns.test")}
+	d.use([]*endpoint{{addr: silentServer(t), name: "dns.test"}, d.dohEndpoint(ts.doh, "dns.test")})
 	for i, name := range []string{"one.test", "two.test"} {
 		begin := time.Now()
 		addrs, err := d.LookupNetIP(context.Background(), name)
@@ -219,13 +232,13 @@ func TestDNSOverHTTPSWhenDoTBlocked(t *testing.T) {
 func TestOtherOperator(t *testing.T) {
 	first, second := startServer(t), startServer(t)
 	d := newTestResolver(t, first)
-	d.endpoints = append(d.endpoints, &endpoint{addr: second.dot, name: "dns.test"})
+	d.use(append(d.endpoints, &endpoint{addr: second.dot, name: "dns.test"}))
 	if _, err := d.LookupNetIP(context.Background(), "x.test"); err != nil || second.queries.Load() != 0 {
 		t.Fatalf("%v, %d queries at the second operator", err, second.queries.Load())
 	}
 
 	d = newTestResolver(t, second)
-	d.endpoints = []*endpoint{{addr: "127.0.0.1:1", name: "other.test"}, {addr: second.dot, name: "dns.test"}}
+	d.use([]*endpoint{{addr: "127.0.0.1:1", name: "other.test"}, {addr: second.dot, name: "dns.test"}})
 	if addrs, err := d.LookupNetIP(context.Background(), "x.test"); err != nil || len(addrs) != 2 {
 		t.Fatalf("second operator not used: %v %v", addrs, err)
 	}
@@ -235,7 +248,7 @@ func TestOtherOperator(t *testing.T) {
 func TestNoPlaintextFallback(t *testing.T) {
 	ts := startServer(t)
 	d := newTestResolver(t, ts)
-	d.endpoints = []*endpoint{{addr: "127.0.0.1:1", name: "dns.test"}, d.dohEndpoint("127.0.0.1:1", "dns.test")}
+	d.use([]*endpoint{{addr: "127.0.0.1:1", name: "dns.test"}, d.dohEndpoint("127.0.0.1:1", "dns.test")})
 	// A name the system resolver knows on every machine under test.
 	host, err := os.Hostname()
 	if err != nil {
@@ -254,7 +267,7 @@ func TestNoPlaintextFallback(t *testing.T) {
 func TestServerFailure(t *testing.T) {
 	ts := startServer(t)
 	d := newTestResolver(t, ts)
-	d.endpoints = append(d.endpoints, d.dohEndpoint(ts.doh, "dns.test"))
+	d.use(append(d.endpoints, d.dohEndpoint(ts.doh, "dns.test")))
 	if _, err := d.LookupNetIP(context.Background(), "fails.test"); err == nil {
 		t.Fatal("lookup succeeded")
 	}
@@ -267,7 +280,7 @@ func TestServerFailure(t *testing.T) {
 func TestCheck(t *testing.T) {
 	ts := startServer(t)
 	d := newTestResolver(t, ts)
-	d.endpoints = []*endpoint{{addr: "127.0.0.1:1", name: "down.test"}, d.dohEndpoint(ts.doh, "dns.test")}
+	d.use([]*endpoint{{addr: "127.0.0.1:1", name: "down.test"}, d.dohEndpoint(ts.doh, "dns.test")})
 	if got, err := d.Check(); err != nil || !strings.HasPrefix(got, "dns.test (DNS over HTTPS") {
 		t.Fatalf("%q %v", got, err)
 	}
@@ -279,7 +292,7 @@ func TestCheck(t *testing.T) {
 func TestRejectsWrongCertificateName(t *testing.T) {
 	ts := startServer(t)
 	d := newTestResolver(t, ts)
-	d.endpoints = []*endpoint{{addr: ts.dot, name: "other.name"}, d.dohEndpoint(ts.doh, "other.name")}
+	d.use([]*endpoint{{addr: ts.dot, name: "other.name"}, d.dohEndpoint(ts.doh, "other.name")})
 	if _, err := d.LookupNetIP(context.Background(), "x.test"); err == nil {
 		t.Fatal("resolver accepted a certificate for the wrong name")
 	}
@@ -314,23 +327,61 @@ func TestNewServerSyntax(t *testing.T) {
 			t.Errorf("%q: %s, want %s", in, s, want)
 		}
 	}
-	// The built-in list: three operators, each with both transports, and no
-	// two attempts in a row with the same operator or the same transport.
-	d, err := New(nil, nil)
-	if err != nil {
-		t.Fatal(err)
+}
+
+// From every endpoint a lookup may start with: all are asked, no operator
+// twice while another one that is not used up waits, and with the built-in
+// list never the same transport twice in a row.
+func TestTurns(t *testing.T) {
+	var many []string
+	for i := range 12 {
+		many = append(many, fmt.Sprintf("10.0.0.%d:853#a", i+1))
 	}
-	names := map[string]int{}
-	for i, e := range d.endpoints {
-		names[e.name]++
-		if i > 0 && i != len(DefaultServers) {
-			if last := d.endpoints[i-1]; last.name == e.name || (last.doh == nil) == (e.doh == nil) {
-				t.Errorf("%s follows %s", e, last)
+	for name, servers := range map[string][]string{
+		"built-in":           nil,
+		"one":                {"10.0.0.1#a"},
+		"twelve and one":     append(slices.Clone(many), "10.0.1.1:853#b"),
+		"one and twelve":     append([]string{"10.0.1.1:853#b"}, many...),
+		"uneven, mixed":      {"10.0.0.1#a", "10.0.0.2#a", "10.0.0.3#a", "10.0.1.1:853#b", "10.0.2.1#c", "10.0.0.4#a"},
+		"grouped, unsorted":  {"10.0.1.1#b", "10.0.0.1#a", "10.0.1.2#b", "10.0.2.1:853#c", "10.0.0.2:853#a"},
+		"one of each of six": {"10.0.0.1#a", "10.0.0.2#b", "10.0.0.3#c", "10.0.0.4#d", "10.0.0.5#e", "10.0.0.6#f"},
+	} {
+		d, err := New(servers, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if servers == nil && (len(d.endpoints) != 2*len(DefaultServers) || d.endpoints[0].String() != "dns.quad9.net (DNS over TLS, 9.9.9.9:853)") {
+			t.Fatalf("built-in endpoints: %v", d.endpoints)
+		}
+		for start, order := range d.turns {
+			left := map[string]int{} // endpoints of each operator still to ask
+			for _, e := range d.endpoints {
+				left[e.name]++
+			}
+			seen := map[int]bool{}
+			since := map[string]int{} // turns since the operator was asked
+			for i, n := range order {
+				e := d.endpoints[n]
+				if seen[n] || (i == 0 && n != start) {
+					t.Fatalf("%s, from %d: order %v", name, start, order)
+				}
+				seen[n] = true
+				left[e.name]--
+				for o, n := range left {
+					if o == e.name {
+						since[o] = 0
+					} else if since[o]++; n > 0 && since[o] >= len(left) {
+						t.Errorf("%s, from %d: %s waits for %d turns: %v", name, start, o, since[o], order)
+					}
+				}
+				if servers == nil && i > 0 && (d.endpoints[order[i-1]].doh == nil) == (e.doh == nil) {
+					t.Errorf("%s, from %d: %s follows %s", name, start, e, d.endpoints[order[i-1]])
+				}
+			}
+			if len(order) != len(d.endpoints) {
+				t.Errorf("%s, from %d: %d of %d endpoints", name, start, len(order), len(d.endpoints))
 			}
 		}
-	}
-	if len(d.endpoints) != 2*len(DefaultServers) || len(names) != 3 {
-		t.Fatalf("built-in endpoints: %v", names)
 	}
 }
 
@@ -429,7 +480,7 @@ func TestMuteServers(t *testing.T) {
 		addr, _ := ts.mute(t)
 		eps = append(eps, &endpoint{addr: addr, name: "dns.test"})
 	}
-	d.endpoints = append(eps, d.endpoints...)
+	d.use(append(eps, d.endpoints...))
 	for i, name := range []string{"one.test", "two.test"} {
 		begin := time.Now()
 		addrs, err := d.LookupNetIP(context.Background(), name)
@@ -449,7 +500,7 @@ func TestSlowAnswerStillCounts(t *testing.T) {
 	ts.delay = hedgeDelay + 500*time.Millisecond
 	d := newTestResolver(t, ts)
 	addr, asked := ts.mute(t)
-	d.endpoints = append(d.endpoints, &endpoint{addr: addr, name: "dns.test"})
+	d.use(append(d.endpoints, &endpoint{addr: addr, name: "dns.test"}))
 	begin := time.Now()
 	addrs, err := d.LookupNetIP(context.Background(), "x.test")
 	if err != nil || len(addrs) != 2 || asked.Load() == 0 {
@@ -480,5 +531,266 @@ func TestCallersGiveUpIndependently(t *testing.T) {
 	}
 	if took := <-first; took > 400*time.Millisecond {
 		t.Errorf("first caller waited %v beyond its deadline", took)
+	}
+	if d.LookupNetIP(context.Background(), "x.test"); ts.queries.Load() != 2 {
+		t.Error("the answer the first caller did not wait for was not cached")
+	}
+}
+
+// One address family is enough to connect: a lookup does not wait long for a
+// query that gets no answer. (Some name servers ignore AAAA queries.)
+func TestAddressFamilies(t *testing.T) {
+	const a, aaaa = dnsmessage.TypeA, dnsmessage.TypeAAAA
+	for _, tc := range []struct {
+		name         string
+		host         string
+		silent       dnsmessage.Type // never answered; 0 = none
+		slow         dnsmessage.Type // answered after 100 ms
+		want         int             // addresses
+		is6          bool
+		err          error
+		failed       bool // an error that is not "no such host" and is not cached
+		limit        time.Duration
+		cachedAtMost time.Duration
+	}{
+		{name: "AAAA never answered", host: "x.test", silent: aaaa, want: 1, limit: time.Second, cachedAtMost: negativeTTL},
+		{name: "A never answered", host: "x.test", silent: a, want: 1, is6: true, limit: 2*hedgeDelay + time.Second, cachedAtMost: negativeTTL},
+		{name: "AAAA a little later", host: "x.test", slow: aaaa, want: 2, limit: time.Second},
+		{name: "A a little later", host: "x.test", slow: a, want: 2, limit: time.Second},
+		{name: "no such name, A never answered", host: "nx.test", silent: a, err: ErrNotFound, limit: time.Second},
+		// An empty answer says nothing about the other family.
+		{name: "no AAAA record, A never answered", host: "missing.test", silent: a, failed: true, limit: exchangeTO + time.Second},
+		{name: "no A record, AAAA never answered", host: "missing.test", silent: aaaa, failed: true, limit: exchangeTO + time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ts := startServer(t)
+			ts.silent, ts.slow = tc.silent, tc.slow
+			d := newTestResolver(t, ts)
+			begin := time.Now()
+			addrs, err := d.LookupNetIP(context.Background(), tc.host)
+			if took := time.Since(begin); took > tc.limit {
+				t.Errorf("took %v, want less than %v", took, tc.limit)
+			}
+			if tc.failed {
+				d.cacheMu.Lock()
+				defer d.cacheMu.Unlock()
+				if err == nil || errors.Is(err, ErrNotFound) || len(d.cache) != 0 {
+					t.Fatalf("got %v, %v; %d cached", addrs, err, len(d.cache))
+				}
+				return
+			}
+			if err != tc.err || len(addrs) != tc.want || (tc.want == 1 && addrs[0].Is6() != tc.is6) {
+				t.Fatalf("got %v, %v", addrs, err)
+			}
+			d.cacheMu.Lock()
+			left := time.Until(d.cache[tc.host].expires)
+			d.cacheMu.Unlock()
+			if tc.cachedAtMost > 0 && left > tc.cachedAtMost {
+				t.Errorf("incomplete answer cached for %v", left)
+			}
+		})
+	}
+}
+
+// An earlier server that fails late does not cost the one being asked its
+// turn, and does not disclose the name to yet another operator.
+func TestLateFailureAsksNobodyElse(t *testing.T) {
+	ts, third := startServer(t), startServer(t)
+	ts.delay = 450 * time.Millisecond
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", ts.tls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		c.Read(make([]byte, 512))
+		time.Sleep(hedgeDelay + 150*time.Millisecond)
+		c.Close()
+	}()
+	d := newTestResolver(t, ts)
+	d.tlsCfg.RootCAs = ts.pool.Clone()
+	d.use([]*endpoint{{addr: ln.Addr().String(), name: "dns.test"}, {addr: ts.dot, name: "dns.test"}, {addr: third.dot, name: "dns.test"}})
+	a, err := d.query(context.Background(), "x.test", dnsmessage.TypeA)
+	if err != nil || a.ep != 1 {
+		t.Fatalf("answered by endpoint %d, %v; want 1", a.ep, err)
+	}
+	if n := third.handshakes.Load(); n != 0 {
+		t.Errorf("a third operator was contacted")
+	}
+}
+
+// Which operator is asked next must not depend on the lookups before: not on
+// a new resolver only, but from every endpoint that may have worked last.
+func TestOperatorsTakeTurnsAfterSuccess(t *testing.T) {
+	const answers, fails, mute = 0, 1, 2
+	ts := startServer(t)
+	server := func() (addr string, mode, asked *atomic.Int32) {
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", ts.tls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		mode, asked = new(atomic.Int32), new(atomic.Int32)
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					defer c.Close()
+					for {
+						q := make([]byte, 512)
+						n, err := c.Read(q)
+						if err != nil || mode.Load() == fails {
+							return
+						}
+						asked.Add(1)
+						if mode.Load() == answers {
+							c.Write(ts.answer(q[2:n]))
+						}
+					}
+				}()
+			}
+		}()
+		return ln.Addr().String(), mode, asked
+	}
+
+	// Twelve addresses of one operator, one of another.
+	var servers []string
+	var modes []*atomic.Int32
+	for range 12 {
+		addr, mode, _ := server()
+		servers, modes = append(servers, addr+"#dns.test"), append(modes, mode)
+	}
+	addr, other, asked := server()
+	d, err := New(append(servers, addr+"#other.test"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	d.tlsCfg.RootCAs = ts.pool
+
+	// The second address of the large operator is the first to answer.
+	modes[0].Store(fails)
+	other.Store(fails)
+	if _, err := d.LookupNetIP(context.Background(), "one.test"); err != nil {
+		t.Fatal(err)
+	}
+	if e := d.endpoints[d.first()]; e.addr+"#dns.test" != servers[1] {
+		t.Fatalf("the next lookup starts with %s", e)
+	}
+	// Then that operator stops answering altogether.
+	for _, m := range modes {
+		m.Store(mute)
+	}
+	other.Store(answers)
+	begin := time.Now()
+	addrs, err := d.LookupNetIP(context.Background(), "two.test")
+	took := time.Since(begin)
+	if err != nil || len(addrs) != 2 || took > hedgeDelay+time.Second {
+		t.Errorf("%v %v after %v; the other operator was asked %d times", addrs, err, took, asked.Load())
+	}
+}
+
+// A connection that has been idle for long may be dead without either end
+// having been told, for example after a NAT forgot it: it is not used again.
+func TestOldConnectionsAreNotReused(t *testing.T) {
+	ts := startServer(t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", ts.tls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				q := make([]byte, 512)
+				if n, err := c.Read(q); err == nil {
+					c.Write(ts.answer(q[2:n]))
+				}
+				io.Copy(io.Discard, c) // from now on: no answer, no error
+			}()
+		}
+	}()
+	d := newTestResolver(t, ts)
+	d.use([]*endpoint{{addr: ln.Addr().String(), name: "dns.test"}})
+	if _, err := d.LookupNetIP(context.Background(), "one.test"); err != nil {
+		t.Fatal(err)
+	}
+	d.idleMu.Lock()
+	for i := range d.idle {
+		d.idle[i].until = time.Now()
+	}
+	n := len(d.idle)
+	d.idleMu.Unlock()
+	begin := time.Now()
+	addrs, err := d.LookupNetIP(context.Background(), "two.test")
+	if n != 2 || err != nil || len(addrs) != 2 {
+		t.Fatalf("%d idle connections; then %v, %v after %v", n, addrs, err, time.Since(begin))
+	}
+}
+
+// An operator that answers with a failure is not asked again over its other
+// endpoints; the rest go on taking turns, however many drop out and when.
+func TestTurnsGoOnAfterRefusals(t *testing.T) {
+	const refuses, breaks, answers = "fails.test.", "", "x.test."
+	ts := startServer(t)
+	var mu sync.Mutex
+	var asked []int
+	server := func(n int, as string) string {
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", ts.tls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				q := make([]byte, 512)
+				if k, err := c.Read(q); err == nil {
+					mu.Lock()
+					asked = append(asked, n)
+					mu.Unlock()
+					if as != breaks {
+						a := ts.answer(q[2:k])
+						if as == refuses {
+							a[5] |= byte(dnsmessage.RCodeServerFailure)
+						}
+						c.Write(a)
+					}
+				}
+				c.Close()
+			}
+		}()
+		return ln.Addr().String()
+	}
+	d := newTestResolver(t, ts)
+	var eps []*endpoint
+	for i, e := range []struct{ name, as string }{
+		{"dns.test", refuses}, {"other.test", breaks}, {"third.test", breaks},
+		{"dns.test", answers}, {"other.test", refuses}, {"third.test", answers},
+	} {
+		eps = append(eps, &endpoint{addr: server(i, e.as), name: e.name})
+	}
+	d.use(eps)
+	a, err := d.query(context.Background(), "x.test", dnsmessage.TypeA)
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []int{0, 1, 2, 4, 5}; err != nil || a.ep != 5 || !slices.Equal(asked, want) {
+		t.Fatalf("asked %v, want %v; answered by %d, %v", asked, want, a.ep, err)
 	}
 }

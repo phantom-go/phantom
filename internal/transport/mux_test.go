@@ -163,3 +163,27 @@ func TestMuxStreamAbandoned(t *testing.T) {
 		t.Fatal("session closed")
 	}
 }
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+// A failure to tell the peer is reported.
+func TestMuxStreamCloseReportsFailure(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	go io.Copy(io.Discard, b)
+	sess, err := NewMuxSession(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	st, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("no way out")
+	if err := NewMuxStream(st, failingWriter{want}).Close(); err != want {
+		t.Fatalf("Close: %v, want %v", err, want)
+	}
+}

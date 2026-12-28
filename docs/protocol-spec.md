@@ -211,7 +211,7 @@ client already discards:
 
 | Connection | Padding |
 |:---|:---|
-| Plain Trojan `CONNECT` | zero padding inside the first TLS records (RFC 8446, section 5.4), at most one full record each; TLS 1.3 only |
+| Plain Trojan `CONNECT` | zero padding inside the first TLS records (RFC 9846, section 5.4), at most one full record each; TLS 1.3 only |
 | smux (trojan-go mux, sing-mux) | a data frame for stream 0, which never exists; also after the second and third write (0–1200 bytes) |
 | `h2mux` | a `Padding` field in the response header, which waits up to 1 s for the first data and leaves together with it |
 

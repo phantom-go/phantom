@@ -32,7 +32,7 @@ import (
 // Plain Trojan has no room for padding: after the request the connection
 // carries the website's bytes and nothing else, so the sizes of the website's
 // own TLS handshake show. TLS 1.3 itself has room, though: any record may end
-// in zero padding (RFC 8446, section 5.4), which every client removes without
+// in zero padding (RFC 9846, section 5.4), which every client removes without
 // the application noticing. crypto/tls does not offer it, so a recordPadConn
 // between crypto/tls and the socket adds it to the first records the server
 // sends.
@@ -51,11 +51,16 @@ import (
 // one, never both. crypto/tls uses a new number for every record it encrypts
 // and refuses to write application data after a failed write, so a number is
 // never retried. The padded record is a function of the plaintext alone, so
-// what leaves is what crypto/tls would send if it could pad.
+// what leaves is what crypto/tls would send if it could pad. The original
+// stays in memory, next to the key: whoever can read the one there has no
+// need of the other.
 //
-// Key material is not held longer than crypto/tls holds it. After a key
-// update the old write key must not be recoverable from memory; since the
-// server announces the update with a write of its own, the secret is dropped
+// Go cannot promise that memory is erased, and crypto/tls does not erase its
+// own keys; the aim here is to add as little as possible to that. Our copies
+// of the secret and of the key are erased after use (a cipher cannot be, it
+// is left to the garbage collector as in crypto/tls), and none is held longer
+// than crypto/tls holds its own: after a key update the old one goes. The
+// server announces the update with a write of its own, so the secret goes
 // at the first write that is not padded, and the padder at the first record
 // that is not application data.
 
@@ -71,8 +76,8 @@ const (
 // ListenTLS is tls.Listen with record padding available (PadRecords). It needs
 // the GetConfigForClient and KeyLogWriter fields of cfg for itself.
 func ListenTLS(network, addr string, cfg *tls.Config) (net.Listener, error) {
-	if cfg.GetConfigForClient != nil || cfg.KeyLogWriter != nil {
-		return nil, errors.New("transport: ListenTLS does not support GetConfigForClient or KeyLogWriter")
+	if cfg == nil || cfg.GetConfigForClient != nil || cfg.KeyLogWriter != nil {
+		return nil, errors.New("transport: ListenTLS needs a config without GetConfigForClient and KeyLogWriter")
 	}
 	ln, err := net.Listen(network, addr)
 	if err != nil {
@@ -83,6 +88,7 @@ func ListenTLS(network, addr string, cfg *tls.Config) (net.Listener, error) {
 
 // padConfig returns a config for servers whose connections are recordPadConns.
 func padConfig(cfg *tls.Config) *tls.Config {
+	cfg = cfg.Clone() // the caller's may change
 	outer := cfg.Clone()
 	outer.GetConfigForClient = func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 		pc, ok := h.Conn.(*recordPadConn)
@@ -143,6 +149,11 @@ func (c *recordPadConn) expireSecret() {
 type keyLog struct{ c *recordPadConn }
 
 func (k keyLog) Write(line []byte) (int, error) {
+	// crypto/tls formats a line for every secret of the handshake and drops
+	// it after this call. Without this they would all stay in memory until
+	// it is used for something else. (fmt may keep the last one in a buffer
+	// until it formats the next text.)
+	defer clear(line)
 	// "SERVER_TRAFFIC_SECRET_0 <client random> <secret>"
 	if f := bytes.Fields(line); len(f) == 3 && string(f[0]) == "SERVER_TRAFFIC_SECRET_0" {
 		s := make([]byte, hex.DecodedLen(len(f[2])))
@@ -251,7 +262,7 @@ func newRecordPadder(suite uint16, secret []byte, budget int) (*recordPadder, er
 	return &recordPadder{aead: aead, iv: iv, budget: budget}, nil
 }
 
-// expandLabel is HKDF-Expand-Label (RFC 8446, section 7.1) without context.
+// expandLabel is HKDF-Expand-Label (RFC 9846, section 7.1) without context.
 func expandLabel(h func() hash.Hash, secret []byte, label string, n int) ([]byte, error) {
 	label = "tls13 " + label
 	info := binary.BigEndian.AppendUint16(nil, uint16(n))

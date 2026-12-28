@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"io"
 	mrand "math/rand/v2"
 	"net"
@@ -316,12 +319,7 @@ func TestPadRecordsNeverReusesANumber(t *testing.T) {
 		cli.Close()
 		<-done
 
-		var secret []byte
-		for _, l := range strings.Split(keys.String(), "\n") {
-			if f := strings.Fields(l); len(f) == 3 && f[0] == "SERVER_TRAFFIC_SECRET_0" {
-				secret, _ = hex.DecodeString(f[2])
-			}
-		}
+		secret := loggedSecret(keys.String(), "SERVER_TRAFFIC_SECRET_0")
 		p, err := newRecordPadder(cli.ConnectionState().CipherSuite, secret, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -385,5 +383,150 @@ func TestPadRecordsForgetsTheSecret(t *testing.T) {
 	}
 	if PadRecords(srv) {
 		t.Error("padding without a key")
+	}
+	for _, label := range []string{"SERVER_TRAFFIC_SECRET_0", "CLIENT_HANDSHAKE_TRAFFIC_SECRET"} {
+		line := []byte(label + " 00ff 0123456789abcdef\n")
+		if n, err := (keyLog{pc}).Write(line); n != len(line) || err != nil || !bytes.Equal(line, make([]byte, n)) {
+			t.Errorf("%s: %d %v, line %q", label, n, err, line)
+		}
+	}
+}
+
+// The client may change the keys at any time and ask the server to do the
+// same (RFC 9846, section 4.7.3). Whether that happens before or during the
+// padding: the client reads exactly what was sent, and the old key is gone.
+func TestPadRecordsKeyUpdate(t *testing.T) {
+	ln := padListenerForTest(t)
+	for _, before := range []bool{true, false} {
+		raw, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		var keys bytes.Buffer
+		cli := tls.Client(raw, &tls.Config{InsecureSkipVerify: true, KeyLogWriter: &keys})
+		shaken := make(chan error, 1)
+		go func() { shaken <- cli.Handshake() }()
+		c, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		srv := c.(*tls.Conn)
+		if err := errors.Join(srv.Handshake(), <-shaken); err != nil {
+			t.Fatal(err)
+		}
+		suite := cli.ConnectionState().CipherSuite
+
+		// crypto/tls cannot ask for a key update, so the client's records
+		// are made here: the request, then one byte under the new key.
+		update := func(secret []byte, seq uint64) {
+			p, err := newRecordPadder(suite, secret, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := sha256.New
+			if suite == tls.TLS_AES_256_GCM_SHA384 {
+				h = sha512.New384
+			}
+			next, _ := expandLabel(h, secret, "traffic upd", len(secret))
+			q, _ := newRecordPadder(suite, next, 0)
+			raw.Write(append(sealRecord(p.aead, p.nonce(seq), []byte{24, 0, 0, 1, 1}, 22),
+				sealRecord(q.aead, q.nonce(0), []byte{1}, recordAppData)...))
+			if _, err := io.ReadFull(srv, make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		secret := loggedSecret(keys.String(), "CLIENT_TRAFFIC_SECRET_0")
+
+		var want []byte
+		write := func(n int) {
+			b := make([]byte, n)
+			rand.Read(b)
+			want = append(want, b...)
+			if _, err := srv.Write(b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if before {
+			update(secret, 0)
+			if PadRecords(srv) {
+				t.Error("padding with the old key")
+			}
+		} else {
+			if !PadRecords(srv) {
+				t.Fatal("padding refused")
+			}
+			pc := srv.NetConn().(*recordPadConn)
+			pc.padder.Load().budget = 60000
+			write(500)
+			if pc.padder.Load() == nil {
+				t.Fatal("padding ended early")
+			}
+			update(secret, 0)
+		}
+		pc := srv.NetConn().(*recordPadConn)
+		if pc.secret != nil || pc.padder.Load() != nil {
+			t.Errorf("before = %v: old key still held", before)
+		}
+		for range 5 {
+			write(700)
+		}
+		got := make([]byte, len(want))
+		if _, err := io.ReadFull(cli, got); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("before = %v: the client read something else, %v", before, err)
+		}
+	}
+}
+
+// Closing a connection on which nothing was sent forgets the secret as well:
+// crypto/tls says goodbye with a write.
+func TestPadRecordsCloseForgetsTheSecret(t *testing.T) {
+	p := newPadPair(t, padListenerForTest(t), &tls.Config{InsecureSkipVerify: true, MaxVersion: tls.VersionTLS13})
+	pc := p.srv.NetConn().(*recordPadConn)
+	pc.padder.Store(nil)
+	(keyLog{pc}).Write([]byte("SERVER_TRAFFIC_SECRET_0 00ff 0123456789abcdef\n"))
+	p.srv.Close()
+	if pc.secret != nil {
+		t.Error("secret still held")
+	}
+}
+
+// loggedSecret finds a secret in a key log.
+func loggedSecret(log, label string) []byte {
+	for _, l := range strings.Split(log, "\n") {
+		if f := strings.Fields(l); len(f) == 3 && f[0] == label {
+			b, _ := hex.DecodeString(f[2])
+			return b
+		}
+	}
+	return nil
+}
+
+// The caller may go on using its config: the listener works with a copy.
+func TestListenTLSCopiesTheConfig(t *testing.T) {
+	cfg := &tls.Config{Certificates: []tls.Certificate{testcert.Get(t)}}
+	ln, err := ListenTLS("tcp", "127.0.0.1:0", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	cfg.Certificates, cfg.MaxVersion = nil, tls.VersionTLS12
+	if p := newPadPair(t, ln, &tls.Config{InsecureSkipVerify: true}); !p.ok {
+		t.Error("the listener noticed the change")
+	}
+}
+
+// Settings that ListenTLS would have to replace are refused, not ignored.
+func TestListenTLSRefusesItsOwnHooks(t *testing.T) {
+	for _, cfg := range []*tls.Config{
+		nil,
+		{KeyLogWriter: io.Discard},
+		{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, nil }},
+	} {
+		if ln, err := ListenTLS("tcp", "127.0.0.1:0", cfg); err == nil {
+			ln.Close()
+			t.Error("accepted")
+		}
 	}
 }
