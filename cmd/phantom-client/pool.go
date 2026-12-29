@@ -28,13 +28,21 @@ var errPoolClosed = errors.New("session pool: closed")
 // transport session (smux over TLS/WS, or a QUIC connection). Both the
 // smux-backed and QUIC-backed implementations live in main.go.
 type pooledSession interface {
-	// OpenStream opens a new multiplexed stream as a duplex byte pipe.
+	// Reserve counts one more stream, before it is opened, so that callers who
+	// arrive together do not all choose a session with room for one. It
+	// reports false, and counts nothing, if the session is full; with force
+	// it always succeeds.
+	Reserve(force bool) bool
+	// OpenStream opens a reserved stream as a duplex byte pipe. The
+	// reservation ends when that fails or when the stream is closed.
 	OpenStream() (io.ReadWriteCloser, error)
 	// Healthy reports whether the session is still usable.
 	Healthy() bool
-	// NumStreams returns the number of currently-open streams, used to
+	// NumStreams returns the number of open and reserved streams, used to
 	// decide when on-demand growth is warranted.
 	NumStreams() int
+	// Full reports whether the session cannot carry another stream now.
+	Full() bool
 	// Close tears the session down.
 	Close() error
 }
@@ -56,6 +64,11 @@ type dialFn func() (pooledSession, error)
 //
 // When maxSize == 1 the pool degenerates to exactly the original
 // single-session behaviour: one connection, reused, re-dialled on death.
+//
+// The exception is a transport that limits the streams of a connection (QUIC).
+// When every session is full, one more is opened whatever maxSize says, up to
+// maxExtraSessions: the alternative is that requests fail. The extra ones get
+// new streams only while the others are full, so they soon fall idle.
 type sessionPool struct {
 	mu       sync.Mutex
 	sessions []pooledSession
@@ -102,6 +115,9 @@ type dialAttempt struct {
 	err  error         // valid once done is closed
 }
 
+// maxExtraSessions is how many sessions beyond maxSize full ones may cause.
+const maxExtraSessions = 15
+
 // newSessionPool builds a pool. maxSize < 1 is clamped to 1. growthThreshold
 // is the per-session concurrent-stream count above which the pool will
 // consider opening another session (ignored when maxSize == 1).
@@ -137,16 +153,45 @@ func (p *sessionPool) pruneLocked() {
 	}
 }
 
-// pickLocked returns the next healthy session round-robin, or nil if the pool
-// is empty. Caller holds p.mu.
+// pickLocked reserves a stream on the next session, or returns nil if the pool
+// is empty: one of the first maxSize round-robin, an extra one if those are
+// full. If all are full it takes one all the same, where the stream has to
+// wait. Caller holds p.mu.
 func (p *sessionPool) pickLocked() pooledSession {
 	if len(p.sessions) == 0 {
 		return nil
 	}
-	s := p.sessions[p.rr%len(p.sessions)]
+	n := min(len(p.sessions), p.maxSize)
+	at := p.rr % n
+	found := false
+	for i := range p.sessions {
+		k := i
+		if i < n {
+			k = (p.rr + i) % n
+		}
+		if p.sessions[k].Reserve(false) {
+			at, found = k, true
+			break
+		}
+	}
 	p.rr++
+	s := p.sessions[at]
+	if !found {
+		s.Reserve(true)
+	}
 	delete(p.idleSince, s)
 	return s
+}
+
+// allFullLocked reports whether no session can take a stream and another may
+// be opened. Caller holds p.mu.
+func (p *sessionPool) allFullLocked() bool {
+	for _, s := range p.sessions {
+		if !s.Full() {
+			return false
+		}
+	}
+	return len(p.sessions) < p.maxSize+maxExtraSessions
 }
 
 // minLoadLocked reports the smallest NumStreams across healthy sessions.
@@ -172,7 +217,7 @@ func (p *sessionPool) minLoadLocked() int {
 // The dial happens with the lock released.
 func (p *sessionPool) OpenStream() (io.ReadWriteCloser, error) {
 	var lastErr error
-	for attempt := 0; attempt < 4; attempt++ {
+	for failures := 0; failures < 4; {
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
@@ -180,9 +225,9 @@ func (p *sessionPool) OpenStream() (io.ReadWriteCloser, error) {
 		}
 		p.pruneLocked()
 
-		empty := len(p.sessions) == 0
-		if empty && p.dialing {
-			// Someone is already establishing the first session: wait
+		none := p.allFullLocked() // also if the pool is empty
+		if none && p.dialing {
+			// Someone is already establishing the session needed: wait
 			// for it rather than piling on another handshake.
 			a := p.attempt
 			p.mu.Unlock()
@@ -193,7 +238,7 @@ func (p *sessionPool) OpenStream() (io.ReadWriteCloser, error) {
 			continue
 		}
 
-		needDial := empty ||
+		needDial := none ||
 			(len(p.sessions) < p.maxSize &&
 				p.minLoadLocked() >= p.growthThreshold &&
 				!p.dialing)
@@ -201,12 +246,10 @@ func (p *sessionPool) OpenStream() (io.ReadWriteCloser, error) {
 		if !needDial {
 			s := p.pickLocked()
 			p.mu.Unlock()
-			if s == nil {
-				continue
-			}
 			stream, err := s.OpenStream()
 			if err != nil {
 				lastErr = err
+				failures++
 				continue
 			}
 			return stream, nil
@@ -228,9 +271,11 @@ func (p *sessionPool) OpenStream() (io.ReadWriteCloser, error) {
 			return nil, err
 		}
 
+		sess.Reserve(true)
 		stream, oerr := sess.OpenStream()
 		if oerr != nil {
 			lastErr = oerr
+			failures++
 			continue
 		}
 		return stream, nil
@@ -267,7 +312,7 @@ func (p *sessionPool) dialLocked() (pooledSession, error) {
 		switch {
 		case p.closed: // Close ran while we were dialling
 			err = errPoolClosed
-		case len(p.sessions) >= p.maxSize: // defensive: never exceed maxSize
+		case len(p.sessions) >= p.maxSize+maxExtraSessions: // defensive
 			err = errPoolUnavailable
 		default:
 			p.sessions = append(p.sessions, sess)

@@ -118,6 +118,10 @@ served by the fallback website (and a wrong password counts towards the
 source's ban). `proxy-authorization` is a hop-by-hop field and must never be
 forwarded to the fallback.
 
+A server allows a limited number of concurrent request streams per connection
+(`initial_max_streams_bidi`; Phantom's allows 100). A client that needs more
+opens another connection rather than letting requests wait.
+
 **Per stream**, the client first writes a [Stream Request](#stream-request),
 then relays payload in both directions. For `CONNECT` the payload begins
 with [Stream Shaping](#stream-shaping) frames. Clients should send the

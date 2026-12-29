@@ -86,6 +86,7 @@ func checkServer(cfg *config.Config) error {
 		return err
 	}
 	defer sess.Close()
+	sess.Reserve(true)
 	st, err := sess.OpenStream()
 	if err != nil {
 		return err

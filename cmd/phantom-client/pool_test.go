@@ -45,6 +45,7 @@ type fakeSession struct {
 	healthy atomic.Bool
 	openErr atomic.Bool
 	closed  atomic.Bool
+	limit   int64 // streams, 0 = none
 }
 
 func newFakeSession(id int) *fakeSession {
@@ -55,15 +56,23 @@ func newFakeSession(id int) *fakeSession {
 
 func (s *fakeSession) OpenStream() (io.ReadWriteCloser, error) {
 	if s.openErr.Load() || !s.healthy.Load() {
+		s.live.Add(-1)
 		return nil, errors.New("fake session: open failed")
 	}
-	s.live.Add(1)
 	s.opened.Add(1)
 	return &fakeStream{parent: s}, nil
 }
 func (s *fakeSession) Healthy() bool   { return s.healthy.Load() && !s.closed.Load() }
 func (s *fakeSession) NumStreams() int { return int(s.live.Load()) }
-func (s *fakeSession) Close() error    { s.closed.Store(true); return nil }
+func (s *fakeSession) Full() bool      { return s.limit > 0 && s.live.Load() >= s.limit }
+func (s *fakeSession) Reserve(force bool) bool {
+	if !force && s.Full() {
+		return false
+	}
+	s.live.Add(1)
+	return true
+}
+func (s *fakeSession) Close() error { s.closed.Store(true); return nil }
 
 // dialerFactory returns a dialFn that hands out fresh fakeSessions and records
 // how many dials happened. An optional delay simulates a slow handshake so the
@@ -425,5 +434,110 @@ func TestPoolCloseDuringDial(t *testing.T) {
 	}
 	if n := dials.Load(); n != 1 {
 		t.Errorf("%d dials, want 1", n)
+	}
+}
+
+// A transport that limits the streams of a connection gets more connections
+// when all are full, even at maxSize 1, and no session more streams than fit.
+func TestPoolOpensMoreWhenFull(t *testing.T) {
+	const limit, requests = 90, 500
+	var mu sync.Mutex
+	var created []*fakeSession
+	p := newSessionPool(1, 16, func() (pooledSession, error) {
+		time.Sleep(20 * time.Millisecond)
+		s := newFakeSession(0)
+		s.limit = limit
+		mu.Lock()
+		created = append(created, s)
+		mu.Unlock()
+		return s, nil
+	})
+	defer p.Close()
+	streams := make(chan io.Closer, requests)
+	var wg sync.WaitGroup
+	for range requests {
+		wg.Go(func() {
+			st, err := p.OpenStream()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			streams <- st
+		})
+	}
+	wg.Wait()
+	close(streams)
+	if want := (requests + limit - 1) / limit; len(created) != want {
+		t.Errorf("%d sessions, want %d", len(created), want)
+	}
+	for i, s := range created {
+		if n := s.live.Load(); n > limit+1 { // the caller that dialled comes on top
+			t.Errorf("session %d has %d streams, limit %d", i, n, limit)
+		}
+	}
+	for st := range streams {
+		st.Close()
+	}
+
+	// With room again, only the first session gets new streams, so that the
+	// extra ones fall idle and are closed.
+	before := created[0].opened.Load()
+	for range 50 {
+		st, err := p.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Close()
+	}
+	if n := created[0].opened.Load() - before; n != 50 {
+		t.Errorf("the first session got %d of 50 new streams", n)
+	}
+	p.idleTimeout = time.Minute
+	p.mu.Lock()
+	p.closeIdleLocked(time.Now())
+	p.closeIdleLocked(time.Now().Add(2 * time.Minute))
+	left := len(p.sessions)
+	p.mu.Unlock()
+	if left != 0 {
+		t.Errorf("%d idle sessions left", left)
+	}
+}
+
+// Even full sessions have an upper limit; beyond it a stream waits for a place.
+func TestPoolExtraSessionLimit(t *testing.T) {
+	var dials atomic.Int64
+	p := newSessionPool(1, 16, func() (pooledSession, error) {
+		dials.Add(1)
+		s := newFakeSession(0)
+		s.limit = 1
+		return s, nil
+	})
+	defer p.Close()
+	for range 3 * (maxExtraSessions + 1) {
+		if _, err := p.OpenStream(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := dials.Load(); n != maxExtraSessions+1 {
+		t.Errorf("%d sessions, want %d", n, maxExtraSessions+1)
+	}
+}
+
+// A reservation ends with the stream, also with one that could not be opened.
+func TestPoolReservationsEnd(t *testing.T) {
+	s := newFakeSession(1)
+	p := newSessionPool(1, 16, func() (pooledSession, error) { return s, nil })
+	defer p.Close()
+	st, err := p.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	s.openErr.Store(true)
+	if _, err := p.OpenStream(); err == nil {
+		t.Fatal("opened a stream on a session that refuses")
+	}
+	if n := s.NumStreams(); n != 0 {
+		t.Errorf("%d streams left", n)
 	}
 }

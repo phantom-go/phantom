@@ -1,6 +1,6 @@
 # Phantom
 
-![Version](https://img.shields.io/badge/version-v3.2.0-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)
+![Version](https://img.shields.io/badge/version-v3.2.1-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)
 
 An encrypted proxy with its own protocol, `phantom://`, over TLS, WebSocket or
 HTTP/3 (QUIC).
@@ -104,7 +104,7 @@ client does not start with `verify: false` and no fingerprint.
 | `tls_fingerprint` | client | `HelloChrome_Auto` | or `HelloRandomized`; Firefox and Edge profiles are outdated |
 | `verify` | client | `true` | verify the certificate against a CA |
 | `pinned_cert_sha256` | client | — | accept only this certificate |
-| `session_pool_size` | client | `1` | max connections to the server (more = faster, less stealthy) |
+| `session_pool_size` | client | `1` | max connections to the server (more = faster, less stealthy). QUIC opens another whenever 90 streams are in use |
 | `session_growth_threshold` | client | `16` | streams per connection before opening another |
 | `session_idle_timeout` | client | `300` | seconds until an unused connection is closed (`-1` = never) |
 | `allow_lan_socks5` | client | `false` | allow SOCKS5 on a non-loopback address (it has no password!) |

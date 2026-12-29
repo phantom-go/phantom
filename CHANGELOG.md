@@ -3,6 +3,22 @@
 Format: [Keep a Changelog](https://keepachangelog.com/). Versions:
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.1] - 2026-12-29
+
+### Privacy
+- DNS: an answer that arrives just when a second operator is due is used, and
+  the name no longer sent to that operator.
+
+### Fixed
+- QUIC: with 100 connections open, further ones waited and failed.
+  phantom-client now opens another connection to the server.
+- DNS: many new names at once opened two connections each, 80 for 40 names. Now
+  at most 32 at a time over TLS, and a few over HTTPS.
+- DNS: a site whose name server wrongly answers IPv6 queries with "no such name"
+  was not found for 15 s if the IPv4 answer took more than 3 s.
+- DNS: if one operator reports a failure and no other can be reached, its other
+  addresses are asked too.
+
 ## [3.2.0] - 2026-12-29
 
 Protocol unchanged (0.4): works with 3.0 and 3.1.

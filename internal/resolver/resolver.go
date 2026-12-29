@@ -67,12 +67,19 @@ var DefaultServers = []string{
 }
 
 const (
-	minTTL       = 5 * time.Second
-	maxTTL       = 30 * time.Minute
-	negativeTTL  = 15 * time.Second
-	maxCache     = 8192
-	sweepEvery   = time.Minute // expired names are forgotten this often
-	maxIdleConns = 4
+	minTTL      = 5 * time.Second
+	maxTTL      = 30 * time.Minute
+	negativeTTL = 15 * time.Second
+	maxCache    = 8192
+	sweepEvery  = time.Minute // expired names are forgotten this often
+	// maxConns limits the DNS over TLS connections to one endpoint. Each
+	// carries one query at a time; further queries wait for their turn, within
+	// their exchangeTO. (Without a limit 40 new names at once opened 80.) A
+	// lower limit makes them wait past hedgeDelay sooner, and then another
+	// operator is asked as well.
+	maxConns = 32
+	// maxConnsHTTP limits those of DNS over HTTPS, which carry any number.
+	maxConnsHTTP = 2
 	idleTime     = 30 * time.Second // an unused connection is kept this long
 	connectTO    = 2 * time.Second  // TCP + TLS handshake with a server
 	exchangeTO   = 5 * time.Second  // connecting (if needed) and one query
@@ -101,6 +108,7 @@ type endpoint struct {
 	addr string          // "ip:port"
 	name string          // on the server's certificate
 	doh  *http.Transport // nil: DNS over TLS
+	busy chan struct{}   // DNS over TLS: one element per connection in use
 }
 
 func (e *endpoint) String() string {
@@ -204,7 +212,8 @@ func New(servers []string, log *slog.Logger) (*Encrypted, error) {
 // use sets the endpoints and the order in which lookups ask them.
 func (d *Encrypted) use(eps []*endpoint) {
 	d.endpoints, d.turns = eps, make([][]int, len(eps))
-	for i := range eps {
+	for i, e := range eps {
+		e.busy = make(chan struct{}, maxConns)
 		d.turns[i] = takeTurns(eps, i)
 	}
 }
@@ -252,7 +261,8 @@ func (d *Encrypted) dohEndpoint(addr, name string) *endpoint {
 			return d.dial(ctx, addr, name, "h2", "http/1.1")
 		},
 		ForceAttemptHTTP2:   true,
-		MaxIdleConnsPerHost: 2,
+		MaxConnsPerHost:     maxConnsHTTP,
+		MaxIdleConnsPerHost: maxConnsHTTP,
 		IdleConnTimeout:     idleTime,
 	}}
 }
@@ -370,7 +380,7 @@ func (d *Encrypted) resolve(host string) ([]netip.Addr, error) {
 	}
 	var addrs []netip.Addr
 	ttl := maxTTL
-	nx := false
+	noName, no6 := false, false // NXDOMAIN for A, for AAAA
 	var errs []error
 	var enough <-chan time.Time
 	for answered := 0; answered < 2; answered++ {
@@ -384,16 +394,14 @@ func (d *Encrypted) resolve(host string) ([]netip.Addr, error) {
 			errs = append(errs, r.err)
 			continue
 		}
-		if r.nx {
-			nx = true
-			if r.qt == dnsmessage.TypeA {
-				break // there is no such name, whatever becomes of the other query
-			}
-			// NXDOMAIN covers every record type, but some name servers give
-			// it for AAAA when a name has only an A record (RFC 4074, 4.2).
-			enough = time.After(waitForIPv4)
-			continue
+		if r.nx && r.qt == dnsmessage.TypeA {
+			noName = true
+			break // there is no such name, whatever becomes of the other query
 		}
+		// NXDOMAIN covers every record type, but some name servers give it for
+		// AAAA when a name has only an A record (RFC 4074, 4.2). Like an empty
+		// answer it is no reason to wait less for the A record.
+		no6 = no6 || r.nx
 		addrs = append(addrs, r.addrs...)
 		if len(r.addrs) > 0 {
 			ttl = min(ttl, r.ttl)
@@ -405,7 +413,10 @@ func (d *Encrypted) resolve(host string) ([]netip.Addr, error) {
 		}
 	}
 
-	if len(addrs) == 0 && len(errs) > 0 && !nx {
+	if len(addrs) == 0 && len(errs) > 0 && !noName {
+		if no6 {
+			return nil, ErrNotFound // likely, but not certain enough to remember
+		}
 		err := errors.Join(errs...)
 		d.warn("encrypted DNS lookup failed without a usable address; the connection is refused rather than looked up in plaintext", err)
 		return nil, fmt.Errorf("resolver: %w", err)
@@ -458,8 +469,9 @@ func (d *Encrypted) store(host string, e cacheEntry) {
 
 // sweep forgets the expired names. Without it the cache was a list of the
 // sites visited since the server started, for anyone who gets hold of its
-// memory.
+// memory. It also closes the connections that have been idle for too long.
 func (d *Encrypted) sweep() {
+	d.closeOldIdle()
 	d.cacheMu.Lock()
 	defer d.cacheMu.Unlock()
 	now := time.Now()
@@ -530,15 +542,17 @@ func (d *Encrypted) query(ctx context.Context, host string, qt dnsmessage.Type) 
 	start := d.first()
 	order := d.turns[start]
 	answers := make(chan answer, total)
-	refused := map[string]bool{} // servers that answered with a failure
+	refused := map[string]bool{} // operators that answered with a failure
+	var skipped []int            // their other endpoints
 	next, asked, pending := 0, 0, 0
 	unanswered := 0 // endpoints that could not be asked
 	first := answer{order: total}
 	ask := func() {
-		for ; next < total && ctx.Err() == nil; next++ {
+		for ; next < len(order) && ctx.Err() == nil; next++ {
 			i := order[next]
 			if refused[d.endpoints[i].name] {
-				continue // the same server would say the same again
+				skipped = append(skipped, i) // would most likely say the same
+				continue
 			}
 			nth := asked
 			go func() { answers <- d.ask(ctx, nth, i, name, qt) }()
@@ -550,32 +564,56 @@ func (d *Encrypted) query(ctx context.Context, host string, qt dnsmessage.Type) 
 	ask()
 	hedge := time.NewTicker(hedgeDelay)
 	defer hedge.Stop()
+	due := false // hedgeDelay has passed since the last endpoint was asked
 	for pending > 0 {
+		// An answer that has arrived comes before the timer: asking one more
+		// operator would tell it the name for nothing.
+		var a answer
 		select {
-		case <-hedge.C:
-			ask()
-		case a := <-answers:
-			pending--
-			if a.err == nil {
-				if a.ep != start && unanswered+pending > 0 {
-					d.stick(a.ep)
-				}
-				return a, nil
-			}
-			// Report the failure of the endpoint asked first: the last ones
-			// are usually IPv6 servers on a host without IPv6.
-			if a.order < first.order {
-				first = a
-			}
-			if errors.As(a.err, new(rcodeError)) {
-				refused[d.endpoints[a.ep].name] = true
-			} else {
-				unanswered++
-			}
-			if a.order == asked-1 { // the one asked last
+		case a = <-answers:
+		default:
+			if due {
+				due = false
 				ask()
-				hedge.Reset(hedgeDelay)
 			}
+			select {
+			case <-hedge.C:
+				due = true
+				continue
+			case a = <-answers:
+			}
+		}
+		pending--
+		if a.err == nil {
+			if a.ep != start && unanswered+pending > 0 {
+				d.stick(a.ep)
+			}
+			return a, nil
+		}
+		// Report the failure of the endpoint asked first: the last ones
+		// are usually IPv6 servers on a host without IPv6.
+		if a.order < first.order {
+			first = a
+		}
+		if errors.As(a.err, new(rcodeError)) {
+			refused[d.endpoints[a.ep].name] = true
+		} else {
+			unanswered++
+		}
+		if a.order == asked-1 { // the one asked last
+			due = false
+			ask()
+			hedge.Reset(hedgeDelay)
+		}
+		if pending == 0 && len(skipped) > 0 && unanswered > 0 {
+			// Not every operator could be asked, so a failure that was only
+			// temporary may be all there is. The operators that reported one
+			// know the name already: ask their other endpoints after all.
+			order, next, skipped = skipped, 0, nil
+			clear(refused)
+			unanswered = 0 // from here on
+			ask()
+			hedge.Reset(hedgeDelay)
 		}
 	}
 	return answer{}, fmt.Errorf("%s: %w (attempts started: %d of %d)", d.endpoints[first.ep], first.err, asked, total)
@@ -605,6 +643,13 @@ func (d *Encrypted) ask(ctx context.Context, order, ep int, name dnsmessage.Name
 
 // exchangeDoT sends a length-prefixed query over DNS over TLS.
 func (d *Encrypted) exchangeDoT(ctx context.Context, ep *endpoint, query []byte) ([]byte, error) {
+	select {
+	case ep.busy <- struct{}{}:
+		// Released after putIdle, so that the next in line finds the connection.
+		defer func() { <-ep.busy }()
+	case <-ctx.Done():
+		return nil, fmt.Errorf("resolver: all %d connections stayed in use: %w", maxConns, ctx.Err())
+	}
 	for {
 		conn := d.getIdle(ep.addr)
 		reused := conn != nil
@@ -683,6 +728,19 @@ func (d *Encrypted) dial(ctx context.Context, addr, name string, protos ...strin
 	return c.(*tls.Conn), nil
 }
 
+func (d *Encrypted) closeOldIdle() {
+	d.idleMu.Lock()
+	defer d.idleMu.Unlock()
+	now := time.Now()
+	d.idle = slices.DeleteFunc(d.idle, func(c idleConn) bool {
+		old := !now.Before(c.until)
+		if old {
+			c.Close()
+		}
+		return old
+	})
+}
+
 func (d *Encrypted) getIdle(server string) *tls.Conn {
 	d.idleMu.Lock()
 	defer d.idleMu.Unlock()
@@ -705,7 +763,7 @@ func (d *Encrypted) getIdle(server string) *tls.Conn {
 func (d *Encrypted) putIdle(c *tls.Conn) {
 	d.idleMu.Lock()
 	defer d.idleMu.Unlock()
-	if len(d.idle) >= maxIdleConns {
+	if len(d.idle) >= maxConns {
 		c.Close()
 		return
 	}

@@ -300,13 +300,18 @@ func (s *smuxSession) OpenStream() (io.ReadWriteCloser, error) {
 	st, err := s.sess.OpenStream()
 	if err != nil {
 		s.dead.Store(true)
+		s.streams.Add(-1)
 		return nil, err
 	}
-	s.streams.Add(1)
 	return &countedSmuxStream{MuxStream: transport.NewMuxStream(st, s.frames), parent: s}, nil
 }
 func (s *smuxSession) Healthy() bool   { return !s.dead.Load() && !s.sess.IsClosed() }
 func (s *smuxSession) NumStreams() int { return int(s.streams.Load()) }
+func (s *smuxSession) Full() bool      { return false }
+func (s *smuxSession) Reserve(bool) bool {
+	s.streams.Add(1)
+	return true
+}
 func (s *smuxSession) Close() error {
 	if s.dead.Load() && s.streams.Load() > 0 {
 		time.AfterFunc(drainTime, s.close)
@@ -520,16 +525,33 @@ type quicSession struct {
 
 func (s *quicSession) OpenStream() (io.ReadWriteCloser, error) {
 	if rejectedRecently() {
+		s.streams.Add(-1)
 		return nil, errRejected
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	defer cancel()
 	st, err := s.h3.OpenStream(ctx)
 	if err != nil {
+		s.streams.Add(-1)
 		return nil, err
 	}
-	s.streams.Add(1)
 	return &countedH3Stream{H3ClientStream: st, parent: s}, nil
+}
+
+// maxQUICStreams is how many streams a connection gets before another one is
+// opened. The server allows 100 at a time, like most HTTP/3 servers, and lets
+// go of a closed one only a round trip later: hence the margin.
+const maxQUICStreams = 90
+
+func (s *quicSession) Full() bool { return s.streams.Load() >= maxQUICStreams }
+
+// Reserve is called by the pool only, one call at a time.
+func (s *quicSession) Reserve(force bool) bool {
+	if !force && s.Full() {
+		return false
+	}
+	s.streams.Add(1)
+	return true
 }
 func (s *quicSession) Healthy() bool   { return s.conn != nil && s.conn.Context().Err() == nil }
 func (s *quicSession) NumStreams() int { return int(s.streams.Load()) }

@@ -37,10 +37,12 @@ type testServer struct {
 	handshakes atomic.Int32 // DNS over TLS
 	queries    atomic.Int32
 	overHTTPS  atomic.Int32
+	httpsConns atomic.Int32
 	badLen     atomic.Int32
 	delay      time.Duration // before every answer; set before the first query
 
-	silent, slow dnsmessage.Type // not answered, answered 100 ms later
+	silent, slow dnsmessage.Type // not answered, answered later by slowBy
+	slowBy       time.Duration   // 0 = 100 ms
 }
 
 func startServer(t *testing.T) *testServer {
@@ -84,6 +86,11 @@ func startServer(t *testing.T) *testServer {
 	}))
 	web.TLS = cfg.Clone()
 	web.EnableHTTP2 = true
+	web.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			ts.httpsConns.Add(1)
+		}
+	}
 	web.StartTLS()
 	t.Cleanup(web.Close)
 	ts.doh = web.Listener.Addr().String()
@@ -121,7 +128,7 @@ func (ts *testServer) answer(q []byte) []byte {
 	case ts.silent:
 		return nil
 	case ts.slow:
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(max(ts.slowBy, 100*time.Millisecond))
 	}
 	name := qq.Name.String()
 	rcode := dnsmessage.RCodeSuccess
@@ -433,12 +440,84 @@ func TestNXDomainIsFinal(t *testing.T) {
 // Some name servers answer AAAA with "no such name" for a name that has only an
 // IPv4 address: that must not hide the address, whichever answer comes first.
 func TestNXDomainForIPv6Only(t *testing.T) {
-	ts := startServer(t)
-	ts.slow = dnsmessage.TypeA // the wrong answer comes first
-	d := newTestResolver(t, ts)
-	addrs, err := d.LookupNetIP(context.Background(), "site.nx6.test")
-	if err != nil || len(addrs) != 1 || !addrs[0].Is4() {
-		t.Fatalf("got %v, %v; want the IPv4 address", addrs, err)
+	for _, after := range []time.Duration{100 * time.Millisecond, 3500 * time.Millisecond} {
+		t.Run(after.String(), func(t *testing.T) {
+			t.Parallel()
+			ts := startServer(t)
+			ts.slow, ts.slowBy = dnsmessage.TypeA, after // the wrong answer comes first
+			d := newTestResolver(t, ts)
+			addrs, err := d.LookupNetIP(context.Background(), "site.nx6.test")
+			if err != nil || len(addrs) != 1 || !addrs[0].Is4() {
+				t.Fatalf("got %v, %v; want the IPv4 address", addrs, err)
+			}
+		})
+	}
+}
+
+// If the IPv4 query fails, the wrong answer for IPv6 is not remembered.
+func TestUncertainAnswerIsNotCached(t *testing.T) {
+	d := newTestResolver(t, startServer(t))
+	if _, err := d.LookupNetIP(context.Background(), "a-fails.nx6.test"); err != ErrNotFound {
+		t.Fatalf("got %v, want ErrNotFound", err)
+	}
+	d.cacheMu.Lock()
+	defer d.cacheMu.Unlock()
+	if len(d.cache) != 0 {
+		t.Error("cached")
+	}
+}
+
+// Many new names at once share a few connections instead of opening two each,
+// and none of them fails or is sent to a second operator because of that.
+func TestConnectionLimit(t *testing.T) {
+	for _, over := range []string{"TLS", "HTTPS"} {
+		t.Run(over, func(t *testing.T) {
+			ts := startServer(t)
+			ts.delay = 20 * time.Millisecond
+			d := newTestResolver(t, ts)
+			// All connections made, not only those open at one time: one that is
+			// given up, on a busy machine, is replaced.
+			most, connections := int32(maxConns*3/2), &ts.handshakes
+			if over == "HTTPS" {
+				d.use([]*endpoint{d.dohEndpoint(ts.doh, "dns.test")})
+				most, connections = 10, &ts.httpsConns
+			}
+			second := startServer(t)
+			d.use(append(d.endpoints, &endpoint{addr: second.dot, name: "other.test"}))
+			var wg sync.WaitGroup
+			begin := time.Now()
+			for i := range 100 {
+				wg.Go(func() {
+					if _, err := d.LookupNetIP(context.Background(), fmt.Sprintf("n%d.test", i)); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			wg.Wait()
+			if n := connections.Load(); n > most {
+				t.Errorf("%d connections, want at most %d", n, most)
+			}
+			if n := second.queries.Load(); n != 0 && time.Since(begin) < hedgeDelay {
+				t.Errorf("%d queries went to a second operator", n)
+			}
+		})
+	}
+}
+
+// A query that finds every connection in use waits, but not beyond its time.
+func TestWaitingForConnection(t *testing.T) {
+	d := newTestResolver(t, startServer(t))
+	ep := d.endpoints[0]
+	for range maxConns {
+		ep.busy <- struct{}{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := d.exchangeDoT(ctx, ep, nil); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "in use") {
+		t.Errorf("got %v", err)
+	}
+	if len(ep.busy) != maxConns {
+		t.Errorf("a query that never got a connection released one: %d in use", len(ep.busy))
 	}
 }
 
@@ -628,6 +707,7 @@ func TestAddressFamilies(t *testing.T) {
 		is6          bool
 		err          error
 		failed       bool // an error that is not "no such host" and is not cached
+		uncached     bool
 		limit        time.Duration
 		cachedAtMost time.Duration
 	}{
@@ -635,7 +715,7 @@ func TestAddressFamilies(t *testing.T) {
 		{name: "A never answered", host: "x.test", silent: a, want: 1, is6: true, limit: 2*hedgeDelay + time.Second, cachedAtMost: negativeTTL},
 		{name: "AAAA a little later", host: "x.test", slow: aaaa, want: 2, limit: time.Second},
 		{name: "A a little later", host: "x.test", slow: a, want: 2, limit: time.Second},
-		{name: "no such name, A never answered", host: "nx.test", silent: a, err: ErrNotFound, limit: waitForIPv4 + time.Second},
+		{name: "no such name, A never answered", host: "nx.test", silent: a, err: ErrNotFound, limit: exchangeTO + time.Second, uncached: true},
 		{name: "no such name, AAAA never answered", host: "nx.test", silent: aaaa, err: ErrNotFound, limit: time.Second},
 		// An empty answer says nothing about the other family.
 		{name: "no AAAA record, A never answered", host: "missing.test", silent: a, failed: true, limit: exchangeTO + time.Second},
@@ -663,6 +743,9 @@ func TestAddressFamilies(t *testing.T) {
 				t.Fatalf("got %v, %v", addrs, err)
 			}
 			d.cacheMu.Lock()
+			if tc.uncached && len(d.cache) != 0 {
+				t.Error("an uncertain answer was cached")
+			}
 			left := time.Until(d.cache[tc.host].expires)
 			d.cacheMu.Unlock()
 			if tc.cachedAtMost > 0 && left > tc.cachedAtMost {
@@ -830,7 +913,22 @@ func TestOldConnectionsAreNotReused(t *testing.T) {
 // An operator that answers with a failure is not asked again over its other
 // endpoints; the rest go on taking turns, however many drop out and when.
 func TestTurnsGoOnAfterRefusals(t *testing.T) {
+	t.Run("another operator answers", func(t *testing.T) {
+		testTurns(t, true, []int{0, 1, 2, 4, 5}, 5)
+	})
+	// The operator that failed is all there is: its other endpoint is asked
+	// after all, once nobody else is left.
+	t.Run("no other operator can be reached", func(t *testing.T) {
+		testTurns(t, false, []int{0, 1, 2, 4, 5, 3}, 3)
+	})
+}
+
+func testTurns(t *testing.T, thirdAnswers bool, want []int, by int) {
 	const refuses, breaks, answers = "fails.test.", "", "x.test."
+	last := breaks
+	if thirdAnswers {
+		last = answers
+	}
 	ts := startServer(t)
 	var mu sync.Mutex
 	var asked []int
@@ -868,7 +966,7 @@ func TestTurnsGoOnAfterRefusals(t *testing.T) {
 	var eps []*endpoint
 	for i, e := range []struct{ name, as string }{
 		{"dns.test", refuses}, {"other.test", breaks}, {"third.test", breaks},
-		{"dns.test", answers}, {"other.test", refuses}, {"third.test", answers},
+		{"dns.test", answers}, {"other.test", refuses}, {"third.test", last},
 	} {
 		eps = append(eps, &endpoint{addr: server(i, e.as), name: e.name})
 	}
@@ -876,7 +974,7 @@ func TestTurnsGoOnAfterRefusals(t *testing.T) {
 	a, err := d.query(context.Background(), "x.test", dnsmessage.TypeA)
 	mu.Lock()
 	defer mu.Unlock()
-	if want := []int{0, 1, 2, 4, 5}; err != nil || a.ep != 5 || !slices.Equal(asked, want) {
+	if err != nil || a.ep != by || !slices.Equal(asked, want) {
 		t.Fatalf("asked %v, want %v; answered by %d, %v", asked, want, a.ep, err)
 	}
 }
