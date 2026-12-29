@@ -55,6 +55,7 @@ var version = "dev"
 func main() {
 	useQUIC := flag.Bool("quic", false, "use QUIC transport")
 	configPath := flag.String("config", "config.json", "path to configuration file")
+	doImport := flag.Bool("import", false, "ask for a phantom:// link and save it as the configuration file")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	logLevel := flag.String("log-level", os.Getenv("PHANTOM_LOG_LEVEL"), "log level: debug, info, warn, error")
 	flag.Parse()
@@ -65,7 +66,23 @@ func main() {
 		return
 	}
 
-	cfg, err := config.LoadFromFile(*configPath)
+	if isLink(flag.Arg(0)) {
+		log.Error("a link contains the password and does not belong on the command line, where it stays in the shell's history; run phantom-client --import and paste it")
+		os.Exit(2)
+	}
+	if *doImport {
+		if err := importLink(os.Stdin, os.Stderr, *configPath, checkServer); err != nil {
+			log.Error("import link", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	cfg, err := config.LoadClient(*configPath)
+	if errors.Is(err, os.ErrNotExist) {
+		log.Error("there is no configuration file yet; run phantom-client --import and paste your phantom:// link", "file", *configPath)
+		os.Exit(1)
+	}
 	if err != nil {
 		log.Error("load config", "err", err)
 		os.Exit(1)
@@ -74,9 +91,6 @@ func main() {
 		log.Warn("config file is readable by other users and contains the password; run: chmod 600 " + *configPath)
 	}
 	passwordHash = protocol.HashPassword(cfg.Client.Password)
-	if !cfg.Client.VerifyEnabled() && cfg.Client.PinnedCertSHA256 == "" {
-		log.Warn("verify=false without pinned_cert_sha256: the server is NOT authenticated and the tunnel is open to man-in-the-middle attacks")
-	}
 	switch cfg.Client.TLSFingerprint {
 	case "HelloFirefox_Auto", "HelloEdge_Auto":
 		// uTLS's newest Firefox parrot is Firefox 120 (2023) and its Edge
@@ -132,8 +146,9 @@ func dialUTLS(serverAddr string, fingerprint string, verify bool, pin []byte, al
 		if c, err = dialUTLSOnce(serverAddr, fingerprint, verify, pin, alpn); err == nil {
 			return c, nil
 		}
-		if errors.Is(err, errPinMismatch) {
-			return nil, err
+		var ne net.Error
+		if errors.Is(err, errPinMismatch) || errors.As(err, &ne) {
+			return nil, err // not the ClientHello's fault
 		}
 	}
 	return nil, err
@@ -270,26 +285,40 @@ type smuxSession struct {
 	conn    net.Conn
 	frames  io.Writer // where sess writes its frames
 	streams atomic.Int64
+	// dead is set as soon as the connection fails. smux itself only closes a
+	// session whose connection has ended when the next keep-alive timeout
+	// expires; until then, for up to a minute after the server restarted, it
+	// looked healthy and every request failed.
+	dead atomic.Bool
 }
+
+// drainTime is how long the streams of a failed connection may still deliver
+// what they received before it failed.
+const drainTime = 5 * time.Second
 
 func (s *smuxSession) OpenStream() (io.ReadWriteCloser, error) {
 	st, err := s.sess.OpenStream()
 	if err != nil {
+		s.dead.Store(true)
 		return nil, err
 	}
 	s.streams.Add(1)
 	return &countedSmuxStream{MuxStream: transport.NewMuxStream(st, s.frames), parent: s}, nil
 }
-func (s *smuxSession) Healthy() bool   { return s.sess != nil && !s.sess.IsClosed() }
+func (s *smuxSession) Healthy() bool   { return !s.dead.Load() && !s.sess.IsClosed() }
 func (s *smuxSession) NumStreams() int { return int(s.streams.Load()) }
 func (s *smuxSession) Close() error {
-	if s.sess != nil {
-		s.sess.Close()
-	}
-	if s.conn != nil {
-		s.conn.Close()
+	if s.dead.Load() && s.streams.Load() > 0 {
+		time.AfterFunc(drainTime, s.close)
+	} else {
+		s.close()
 	}
 	return nil
+}
+
+func (s *smuxSession) close() {
+	s.sess.Close()
+	s.conn.Close()
 }
 
 // countedSmuxStream decrements the parent's live-stream counter once on Close.
@@ -307,6 +336,9 @@ func (c *countedSmuxStream) Close() error {
 // dialSmuxSession performs the full uTLS (+ optional WebSocket) + smux
 // handshake. It is invoked by the pool with no lock held.
 func dialSmuxSession(cfg *config.Config) (pooledSession, error) {
+	if rejectedRecently() {
+		return nil, errRejected
+	}
 	// 1. Establish the underlying uTLS connection (obfuscates JA3/JA4).
 	var alpn []string
 	if cfg.Client.Transport == "ws" {
@@ -333,14 +365,59 @@ func dialSmuxSession(cfg *config.Config) (pooledSession, error) {
 	//    Writes are coalesced, so the session header, a stream's opening
 	//    frames and its first data leave together instead of as a series of
 	//    small fixed-size TLS records.
+	s := &smuxSession{conn: conn}
 	frames := &headerConn{Conn: transport.NewCoalesceConn(conn), header: buildSessionHeader(passwordHash)}
-	sess, err := smux.Client(frames, transport.MuxConfig(transport.ClientMuxVersion))
+	frames.onEnd = func(err error) {
+		s.dead.Store(true)
+		if errors.Is(err, errRejected) {
+			noteRejected()
+		}
+	}
+	s.frames = frames
+	s.sess, err = smux.Client(frames, transport.MuxConfig(transport.ClientMuxVersion))
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
+	return s, nil
+}
 
-	return &smuxSession{sess: sess, conn: conn, frames: frames}, nil
+// errRejected means that a website answered instead of a Phantom session: that
+// is how the server treats everyone without a valid password. errNoAnswer is
+// less certain, the server may just have been stopped.
+var (
+	errRejected = errors.New("the server did not accept the password, or it is not a Phantom server (after many failures it refuses an address for 5 minutes)")
+	errNoAnswer = errors.New("the server closed the connection without an answer; is the password right?")
+)
+
+// rejectedPause is how long nothing is sent after the server has refused the
+// password. It refuses an address after 20 failures within 5 minutes, which one
+// web page could otherwise cause.
+const rejectedPause = 30 * time.Second
+
+var (
+	rejectedAt             atomic.Int64 // UnixNano, 0 = never
+	rejectedLog, streamLog throttle
+)
+
+func noteRejected() {
+	rejectedAt.Store(time.Now().UnixNano())
+	if rejectedLog.allow(time.Minute) {
+		log.Error(errRejected.Error())
+	}
+}
+
+func rejectedRecently() bool {
+	at := rejectedAt.Load()
+	return at != 0 && time.Since(time.Unix(0, at)) < rejectedPause
+}
+
+// throttle limits how often a message that every request can cause is logged.
+type throttle struct{ last atomic.Int64 }
+
+func (t *throttle) allow(every time.Duration) bool {
+	now, last := time.Now().UnixNano(), t.last.Load()
+	return (last == 0 || now-last >= int64(every)) && t.last.CompareAndSwap(last, now)
 }
 
 // buildSessionHeader opens a multiplexed session (protocol 0.4): the
@@ -364,12 +441,35 @@ func buildSessionHeader(hash string) []byte {
 	return b
 }
 
-// headerConn prepends header to the first Write.
+// headerConn prepends header to the first Write and watches the first Read:
+// an smux session starts with its version, a website's answer does not.
 type headerConn struct {
 	net.Conn
 	mu     sync.Mutex
 	header []byte
 	sent   atomic.Bool
+
+	answered bool        // used only by the session's one reader
+	onEnd    func(error) // called with the first read error, if set
+}
+
+func (c *headerConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	switch {
+	case !c.answered && n > 0 && b[0] != transport.ClientMuxVersion:
+		n, err = 0, errRejected
+	case !c.answered && n == 0 && err == io.EOF:
+		err = errNoAnswer
+	case err == io.EOF:
+		// To a stream, io.EOF means that its peer has finished.
+		err = io.ErrUnexpectedEOF
+	}
+	c.answered = c.answered || n > 0
+	if err != nil && c.onEnd != nil {
+		c.onEnd(err)
+		c.onEnd = nil
+	}
+	return n, err
 }
 
 func (c *headerConn) Write(b []byte) (int, error) {
@@ -419,6 +519,9 @@ type quicSession struct {
 }
 
 func (s *quicSession) OpenStream() (io.ReadWriteCloser, error) {
+	if rejectedRecently() {
+		return nil, errRejected
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	defer cancel()
 	st, err := s.h3.OpenStream(ctx)
@@ -443,6 +546,15 @@ type countedH3Stream struct {
 	*transport.H3ClientStream
 	parent *quicSession
 	once   sync.Once
+}
+
+func (c *countedH3Stream) Read(b []byte) (int, error) {
+	n, err := c.H3ClientStream.Read(b)
+	if errors.Is(err, transport.ErrStreamRejected) {
+		noteRejected()
+		err = errRejected
+	}
+	return n, err
 }
 
 func (c *countedH3Stream) Close() error {
@@ -518,7 +630,9 @@ func handleClientConn(conn net.Conn, pool *sessionPool, cfg *config.Config) {
 
 	stream, err := pool.OpenStream()
 	if err != nil {
-		log.Error("open stream", "err", err)
+		if !errors.Is(err, errRejected) && streamLog.allow(10*time.Second) {
+			log.Error("cannot reach the server", "err", err)
+		}
 		return
 	}
 	defer stream.Close()
@@ -645,9 +759,10 @@ func handleUDP(tcpConn net.Conn, stream io.ReadWriter) {
 	go func() {
 		defer func() { done <- struct{}{} }()
 		br := bufio.NewReaderSize(stream, 16<<10)
+		buf := make([]byte, protocol.MaxUDPPayloadLength)
 		out := make([]byte, 0, 4+1+255+2+protocol.MaxUDPPayloadLength)
 		for {
-			pkt, err := protocol.ReadUDPPacket(br)
+			from, payload, err := protocol.ReadUDPPacketInto(br, buf)
 			if err != nil {
 				return
 			}
@@ -655,7 +770,7 @@ func handleUDP(tcpConn net.Conn, stream io.ReadWriter) {
 			if cAddr == nil {
 				continue
 			}
-			socksPacket, err := socks5.AppendUDPResponse(out[:0], pkt.Address.Host, pkt.Address.Port, pkt.Payload)
+			socksPacket, err := socks5.AppendUDPResponse(out[:0], from.Host, from.Port, payload)
 			if err != nil {
 				continue
 			}

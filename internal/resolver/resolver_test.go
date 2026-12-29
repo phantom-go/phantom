@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -12,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -126,7 +128,7 @@ func (ts *testServer) answer(q []byte) []byte {
 	switch {
 	case strings.HasPrefix(name, "fails"), strings.HasPrefix(name, "a-fails") && qq.Type == dnsmessage.TypeA:
 		rcode = dnsmessage.RCodeServerFailure
-	case strings.HasSuffix(name, "nx.test."):
+	case strings.HasSuffix(name, "nx.test."), strings.HasSuffix(name, "nx6.test.") && qq.Type == dnsmessage.TypeAAAA:
 		rcode = dnsmessage.RCodeNameError
 	}
 	b := dnsmessage.NewBuilder(make([]byte, 2, 512), dnsmessage.Header{ID: h.ID, Response: true, RCode: rcode})
@@ -428,6 +430,82 @@ func TestNXDomainIsFinal(t *testing.T) {
 
 // If only one address family answered, the result is used but not kept for
 // its full TTL.
+// Some name servers answer AAAA with "no such name" for a name that has only an
+// IPv4 address: that must not hide the address, whichever answer comes first.
+func TestNXDomainForIPv6Only(t *testing.T) {
+	ts := startServer(t)
+	ts.slow = dnsmessage.TypeA // the wrong answer comes first
+	d := newTestResolver(t, ts)
+	addrs, err := d.LookupNetIP(context.Background(), "site.nx6.test")
+	if err != nil || len(addrs) != 1 || !addrs[0].Is4() {
+		t.Fatalf("got %v, %v; want the IPv4 address", addrs, err)
+	}
+}
+
+// Names that cannot be in the public DNS are not sent to an operator, and are
+// no reason to report that DNS has failed.
+func TestLocalNamesAreNotSent(t *testing.T) {
+	ts := startServer(t)
+	d := newTestResolver(t, ts)
+	var logged bytes.Buffer
+	d.log = slog.New(slog.NewTextHandler(&logged, nil))
+	for _, name := range []string{"printer", "nas.local", "LOCAL", "wiki.corp.internal", "router.home.arpa", "box.lan",
+		"abcdefghij.onion", "x.alt", "", ".", "a..b.test", ".a.test", "a b.test", "a\x00.test", "b\u00fccher.test",
+		strings.Repeat("x", 64) + ".test", strings.Repeat("x.", 126) + "test"} {
+		if addrs, err := d.LookupNetIP(context.Background(), name); err != ErrNotFound {
+			t.Errorf("%q: %v, %v; want ErrNotFound", name, addrs, err)
+		}
+	}
+	if n := ts.queries.Load(); n != 0 || logged.Len() != 0 {
+		t.Errorf("%d queries sent; logged %q", n, logged.String())
+	}
+	for _, name := range []string{"notlocal.test", "local.test", "_dmarc.a-b.test", "-x-.test", "Xn--bcher-kva.TEST.", strings.Repeat("x", 63) + ".test"} {
+		if _, err := d.LookupNetIP(context.Background(), name); err != nil {
+			t.Errorf("%q: %v", name, err)
+		}
+	}
+}
+
+// Expired names do not stay in memory; the others do.
+func TestSweepForgetsExpiredNames(t *testing.T) {
+	d := newTestResolver(t, startServer(t))
+	d.sweeping = true // no timer: the test calls sweep
+	now := time.Now()
+	d.store("old.test", cacheEntry{expires: now.Add(-time.Second)})
+	d.store("new.test", cacheEntry{expires: now.Add(time.Hour)})
+	d.sweep()
+	d.cacheMu.Lock()
+	_, old := d.cache["old.test"]
+	_, kept := d.cache["new.test"]
+	d.cache["new.test"] = cacheEntry{expires: now}
+	again := d.sweeping
+	d.cacheMu.Unlock()
+	if old || !kept || !again {
+		t.Errorf("expired name kept %v, valid name kept %v, sweeping again %v", old, kept, again)
+	}
+	d.sweep()
+	d.cacheMu.Lock()
+	defer d.cacheMu.Unlock()
+	if len(d.cache) != 0 || d.sweeping {
+		t.Errorf("%d names left, sweeping %v", len(d.cache), d.sweeping)
+	}
+}
+
+// The cache never exceeds its limit and always takes the new entry.
+func TestCacheLimit(t *testing.T) {
+	d := newTestResolver(t, startServer(t))
+	for i := range maxCache + maxCache/8 {
+		name := fmt.Sprintf("n%d.test", i)
+		d.store(name, cacheEntry{expires: time.Now().Add(time.Hour)})
+		if _, ok := d.cache[name]; !ok || len(d.cache) > maxCache {
+			t.Fatalf("after %d names: %d kept, the newest %v", i+1, len(d.cache), ok)
+		}
+	}
+	if len(d.cache) < maxCache-maxCache/16 {
+		t.Errorf("only %d names kept", len(d.cache))
+	}
+}
+
 func TestPartialAnswerCachedBriefly(t *testing.T) {
 	ts := startServer(t)
 	d := newTestResolver(t, ts)
@@ -557,7 +635,8 @@ func TestAddressFamilies(t *testing.T) {
 		{name: "A never answered", host: "x.test", silent: a, want: 1, is6: true, limit: 2*hedgeDelay + time.Second, cachedAtMost: negativeTTL},
 		{name: "AAAA a little later", host: "x.test", slow: aaaa, want: 2, limit: time.Second},
 		{name: "A a little later", host: "x.test", slow: a, want: 2, limit: time.Second},
-		{name: "no such name, A never answered", host: "nx.test", silent: a, err: ErrNotFound, limit: time.Second},
+		{name: "no such name, A never answered", host: "nx.test", silent: a, err: ErrNotFound, limit: waitForIPv4 + time.Second},
+		{name: "no such name, AAAA never answered", host: "nx.test", silent: aaaa, err: ErrNotFound, limit: time.Second},
 		// An empty answer says nothing about the other family.
 		{name: "no AAAA record, A never answered", host: "missing.test", silent: a, failed: true, limit: exchangeTO + time.Second},
 		{name: "no A record, AAAA never answered", host: "missing.test", silent: aaaa, failed: true, limit: exchangeTO + time.Second},
@@ -707,20 +786,26 @@ func TestOldConnectionsAreNotReused(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
+	var later atomic.Bool // connections made before get no answers from then on, and no error
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go func() {
+			go func(fresh bool) {
 				defer c.Close()
 				q := make([]byte, 512)
-				if n, err := c.Read(q); err == nil {
-					c.Write(ts.answer(q[2:n]))
+				for {
+					n, err := c.Read(q)
+					if err != nil {
+						return
+					}
+					if fresh || !later.Load() {
+						c.Write(ts.answer(q[2:n]))
+					}
 				}
-				io.Copy(io.Discard, c) // from now on: no answer, no error
-			}()
+			}(later.Load())
 		}
 	}()
 	d := newTestResolver(t, ts)
@@ -734,9 +819,10 @@ func TestOldConnectionsAreNotReused(t *testing.T) {
 	}
 	n := len(d.idle)
 	d.idleMu.Unlock()
+	later.Store(true)
 	begin := time.Now()
 	addrs, err := d.LookupNetIP(context.Background(), "two.test")
-	if n != 2 || err != nil || len(addrs) != 2 {
+	if n == 0 || err != nil || len(addrs) != 2 {
 		t.Fatalf("%d idle connections; then %v, %v after %v", n, addrs, err, time.Since(begin))
 	}
 }

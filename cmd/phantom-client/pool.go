@@ -70,13 +70,12 @@ type sessionPool struct {
 	// they all observe "needs growth" at once. Only one new dial is in
 	// flight at a time; others reuse whatever is currently available.
 	dialing bool
-	// dialDone is closed when the in-flight dial finishes. Callers that
-	// find the pool EMPTY while a dial is in flight wait on it instead of
-	// starting their own dial. Previously "empty" bypassed the dialing
-	// guard, so N concurrent requests at startup or after a disconnect
-	// fired N simultaneous TLS handshakes (a loud fingerprint, wasted
-	// RTTs) and appended all N sessions — ignoring maxSize entirely.
-	dialDone chan struct{}
+	// attempt is the dial in flight. Callers that find the pool EMPTY wait
+	// for it instead of starting their own. Previously "empty" bypassed the
+	// dialing guard, so N concurrent requests at startup or after a
+	// disconnect fired N simultaneous TLS handshakes (a loud fingerprint,
+	// wasted RTTs) and appended all N sessions — ignoring maxSize entirely.
+	attempt *dialAttempt
 
 	// idleTimeout closes sessions that have carried no streams for this
 	// long (0 = keep sessions forever and re-dial an empty pool, the
@@ -93,6 +92,14 @@ func (p *sessionPool) withIdleTimeout(d time.Duration) *sessionPool {
 	p.idleTimeout = d
 	p.mu.Unlock()
 	return p
+}
+
+// dialAttempt is one dial, shared by everyone who waits for it. They share its
+// failure as well: when each waiter dialled again in turn, a request to an
+// unreachable server failed only after four timeouts, 40 s.
+type dialAttempt struct {
+	done chan struct{} // closed when the dial is over
+	err  error         // valid once done is closed
 }
 
 // newSessionPool builds a pool. maxSize < 1 is clamped to 1. growthThreshold
@@ -177,9 +184,12 @@ func (p *sessionPool) OpenStream() (io.ReadWriteCloser, error) {
 		if empty && p.dialing {
 			// Someone is already establishing the first session: wait
 			// for it rather than piling on another handshake.
-			ch := p.dialDone
+			a := p.attempt
 			p.mu.Unlock()
-			<-ch
+			<-a.done
+			if a.err != nil {
+				return nil, a.err
+			}
 			continue
 		}
 
@@ -244,15 +254,15 @@ func (p *sessionPool) OpenStream() (io.ReadWriteCloser, error) {
 // waiters.
 func (p *sessionPool) dialLocked() (pooledSession, error) {
 	p.dialing = true
-	done := make(chan struct{})
-	p.dialDone = done
+	a := &dialAttempt{done: make(chan struct{})}
+	p.attempt = a
 	p.mu.Unlock()
 
 	sess, err := p.dial()
 
 	p.mu.Lock()
 	p.dialing = false
-	p.dialDone = nil
+	p.attempt = nil
 	if err == nil {
 		switch {
 		case p.closed: // Close ran while we were dialling
@@ -268,7 +278,8 @@ func (p *sessionPool) dialLocked() (pooledSession, error) {
 		}
 	}
 	p.mu.Unlock()
-	close(done)
+	a.err = err
+	close(a.done)
 	return sess, err
 }
 

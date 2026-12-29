@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -111,7 +112,7 @@ type certStore struct {
 func (cs *certStore) load(certFile, keyFile string) error {
 	c, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
-		return err
+		return fmt.Errorf("certificate: %w", err)
 	}
 	cs.cert.Store(&c)
 	return nil
@@ -146,7 +147,7 @@ func main() {
 
 	log = logger.NewWithLevel(*logLevel)
 
-	cfg, err := config.LoadFromFile(*configPath)
+	cfg, err := config.LoadServer(*configPath)
 	if err != nil {
 		log.Error("load config", "err", err)
 		os.Exit(1)
@@ -233,30 +234,18 @@ func main() {
 			os.Exit(1)
 		}
 		log.Info("listening on TCP (WebSocket mode)", "addr", cfg.Server.Listen, "path", cfg.Server.WSPath, "version", version)
-		mux := http.NewServeMux()
-		mux.HandleFunc(cfg.Server.WSPath, func(w http.ResponseWriter, r *http.Request) {
-			if limiter.IsBanned(transport.ClientAddr(r, cfg.Server.TrustProxyHeaders)) {
-				webFallback.ServeHTTP(w, r)
-				return
-			}
-			wsConn, err := transport.AcceptWS(w, r, cfg.Server.TrustProxyHeaders)
-			if err != nil {
-				log.Debug("websocket accept failed", "err", err)
-				return
-			}
-			if shuttingDown.Load() {
-				wsConn.Close()
-				return
-			}
-			wg.Add(1)
-			go func(c net.Conn) {
-				defer wg.Done()
-				handleSession(c, authenticator, limiter, m)
-			}(wsConn)
-		})
-		mux.Handle("/", webFallback)
 		httpServer := &http.Server{
-			Handler:           mux,
+			Handler: wsHandler(cfg, webFallback, limiter, func(c net.Conn) {
+				if shuttingDown.Load() {
+					c.Close()
+					return
+				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					handleSession(c, authenticator, limiter, m)
+				}()
+			}),
 			ReadHeaderTimeout: handshakeTimeout,
 			IdleTimeout:       probeIdleTimeout,
 			MaxHeaderBytes:    16 << 10,
@@ -288,6 +277,27 @@ func main() {
 	log.Info("shutdown complete")
 }
 
+// wsHandler hands WebSocket connections on ws_path to serve and every other
+// request to the website.
+//
+// It is not an http.ServeMux, which reads ws_path as a pattern (a space or a
+// brace in it ended the program) and answers some paths itself, with redirects
+// the website would not send.
+func wsHandler(cfg *config.Config, website http.Handler, limiter *auth.RateLimiter, serve func(net.Conn)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != cfg.Server.WSPath || limiter.IsBanned(transport.ClientAddr(r, cfg.Server.TrustProxyHeaders)) {
+			website.ServeHTTP(w, r)
+			return
+		}
+		c, err := transport.AcceptWS(w, r, cfg.Server.TrustProxyHeaders)
+		if err != nil {
+			log.Debug("websocket accept failed", "err", err)
+			return
+		}
+		serve(c)
+	})
+}
+
 func handleSignals(configPath string, cfg *config.Config, certs *certStore, authenticator auth.Authenticator, m *metrics.Metrics, shuttingDown *atomic.Bool, closers []func()) {
 	log.Info("native protocol: phantom://. " + trojanNotice)
 	sig := make(chan os.Signal, 1)
@@ -303,24 +313,32 @@ func handleSignals(configPath string, cfg *config.Config, certs *certStore, auth
 			return
 		}
 		log.Info("received SIGHUP, reloading configuration")
-		newCfg, err := config.LoadFromFile(configPath)
-		if err != nil {
-			log.Error("reload config failed", "err", err)
+		if err := reload(configPath, cfg, certs, authenticator); err != nil {
+			log.Error("reload refused; the previous users, certificate and website stay in use", "err", err)
 			continue
 		}
-		if newCfg.Server.Listen != cfg.Server.Listen {
-			log.Warn("listen address change requires restart", "current", cfg.Server.Listen, "ignored", newCfg.Server.Listen)
-		}
-		setFallbacks(newCfg.Server.FallbackAddr)
-		authenticator.Reload(newCfg.Server.Passwords)
-		if err := certs.load(newCfg.Server.CertFile, newCfg.Server.KeyFile); err != nil {
-			log.Error("reload cert failed; keeping previous certificate", "err", err)
-		} else {
-			log.Info("certificate reloaded")
-		}
 		logStats(m)
-		log.Info("config reloaded")
+		log.Info("users, certificate and website reloaded")
 	}
+}
+
+// reload replaces the users, the certificate and the website with those in
+// the configuration file: all of them, or none if anything is wrong with it.
+func reload(path string, cfg *config.Config, certs *certStore, authenticator auth.Authenticator) error {
+	newCfg, err := config.LoadServer(path)
+	if err != nil {
+		return err
+	}
+	if err := certs.load(newCfg.Server.CertFile, newCfg.Server.KeyFile); err != nil {
+		return err
+	}
+	// Nothing below can fail.
+	authenticator.Reload(newCfg.Server.Passwords)
+	setFallbacks(newCfg.Server.FallbackAddr)
+	if newCfg.Server.Listen != cfg.Server.Listen {
+		log.Warn("listen address change requires restart", "current", cfg.Server.Listen, "ignored", newCfg.Server.Listen)
+	}
+	return nil
 }
 
 // acceptLoop accepts until the listener is closed. Transient errors such as

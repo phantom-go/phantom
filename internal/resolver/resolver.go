@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -70,6 +71,7 @@ const (
 	maxTTL       = 30 * time.Minute
 	negativeTTL  = 15 * time.Second
 	maxCache     = 8192
+	sweepEvery   = time.Minute // expired names are forgotten this often
 	maxIdleConns = 4
 	idleTime     = 30 * time.Second // an unused connection is kept this long
 	connectTO    = 2 * time.Second  // TCP + TLS handshake with a server
@@ -123,8 +125,9 @@ type Encrypted struct {
 	idleMu sync.Mutex
 	idle   []idleConn
 
-	cacheMu sync.Mutex
-	cache   map[string]cacheEntry
+	cacheMu  sync.Mutex
+	cache    map[string]cacheEntry
+	sweeping bool // sweep is due to run
 
 	flightMu sync.Mutex
 	flights  map[string]*flight
@@ -276,7 +279,7 @@ func (d *Encrypted) LookupNetIP(ctx context.Context, host string) ([]netip.Addr,
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return []netip.Addr{netip.MustParseAddr("::1"), netip.MustParseAddr("127.0.0.1")}, nil
 	}
-	if host == "" || len(host) > 253 {
+	if !public(host) {
 		return nil, ErrNotFound
 	}
 
@@ -320,6 +323,36 @@ func (d *Encrypted) LookupNetIP(ctx context.Context, host string) ([]netip.Addr,
 	}
 }
 
+// localDomains are never in the public DNS. A name in one of them says something
+// about a private network, or about a hidden service, so it is not sent to a DNS
+// operator (RFC 6762, 7686, 8375, 9476; "internal" is reserved by ICANN, "lan"
+// is what many routers use).
+var localDomains = []string{"local", "internal", "home.arpa", "lan", "onion", "alt"}
+
+// public reports whether host can have an address in the public DNS: it is a
+// well-formed name of at least two labels and not in one of localDomains.
+func public(host string) bool {
+	if len(host) > 253 || !strings.Contains(host, ".") {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		for _, c := range []byte(label) {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	for _, d := range localDomains {
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return false
+		}
+	}
+	return true
+}
+
 // resolve queries A and AAAA in parallel and caches the result. It uses its
 // own timeout rather than the caller's context so one impatient caller does
 // not fail a lookup that other callers are waiting on.
@@ -331,7 +364,7 @@ func (d *Encrypted) resolve(host string) ([]netip.Addr, error) {
 	for _, qt := range []dnsmessage.Type{dnsmessage.TypeAAAA, dnsmessage.TypeA} {
 		go func(qt dnsmessage.Type) {
 			a, err := d.query(ctx, host, qt)
-			a.err = err
+			a.qt, a.err = qt, err
 			ch <- a
 		}(qt)
 	}
@@ -340,9 +373,7 @@ func (d *Encrypted) resolve(host string) ([]netip.Addr, error) {
 	nx := false
 	var errs []error
 	var enough <-chan time.Time
-	// NXDOMAIN covers every record type, so one such answer settles the
-	// lookup whatever becomes of the other query.
-	for i := 0; i < 2 && !nx; i++ {
+	for answered := 0; answered < 2; answered++ {
 		var r answer
 		select {
 		case r = <-ch:
@@ -353,7 +384,16 @@ func (d *Encrypted) resolve(host string) ([]netip.Addr, error) {
 			errs = append(errs, r.err)
 			continue
 		}
-		nx = r.nx
+		if r.nx {
+			nx = true
+			if r.qt == dnsmessage.TypeA {
+				break // there is no such name, whatever becomes of the other query
+			}
+			// NXDOMAIN covers every record type, but some name servers give
+			// it for AAAA when a name has only an A record (RFC 4074, 4.2).
+			enough = time.After(waitForIPv4)
+			continue
+		}
 		addrs = append(addrs, r.addrs...)
 		if len(r.addrs) > 0 {
 			ttl = min(ttl, r.ttl)
@@ -399,21 +439,36 @@ func (d *Encrypted) store(host string, e cacheEntry) {
 	d.cacheMu.Lock()
 	defer d.cacheMu.Unlock()
 	if len(d.cache) >= maxCache {
-		// Drop expired entries first, then arbitrary ones (map order is
-		// random) — amortised O(1) per insert.
-		now := time.Now()
+		// Make room by dropping arbitrary entries (map order is random):
+		// amortised O(1) per insert.
 		dropped := 0
-		for k, v := range d.cache {
-			if now.After(v.expires) || dropped < maxCache/16 {
-				delete(d.cache, k)
-				dropped++
-			}
-			if dropped >= maxCache/16 {
+		for k := range d.cache {
+			if dropped++; dropped > maxCache/16 {
 				break
 			}
+			delete(d.cache, k)
 		}
 	}
 	d.cache[host] = e
+	if !d.sweeping {
+		d.sweeping = true
+		time.AfterFunc(sweepEvery, d.sweep)
+	}
+}
+
+// sweep forgets the expired names. Without it the cache was a list of the
+// sites visited since the server started, for anyone who gets hold of its
+// memory.
+func (d *Encrypted) sweep() {
+	d.cacheMu.Lock()
+	defer d.cacheMu.Unlock()
+	now := time.Now()
+	maps.DeleteFunc(d.cache, func(_ string, e cacheEntry) bool { return !now.Before(e.expires) })
+	if d.sweeping = len(d.cache) > 0; d.sweeping {
+		time.AfterFunc(sweepEvery, d.sweep)
+	} else {
+		d.cache = make(map[string]cacheEntry) // a map keeps the memory of deleted entries
+	}
 }
 
 func (d *Encrypted) warn(msg string, err error) {
@@ -446,6 +501,7 @@ func (e rcodeError) Error() string { return "resolver: DNS server returned " + e
 
 // answer is the result of asking one endpoint.
 type answer struct {
+	qt    dnsmessage.Type
 	order int // position in which the endpoint was asked
 	ep    int // index of the endpoint
 	addrs []netip.Addr

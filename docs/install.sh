@@ -570,8 +570,9 @@ print_info() {
         ALLOW_INSECURE=1
     fi
 
-    PHANTOM_URI="phantom://${PASSWORD}@${HOST}:443?type=tcp&security=tls&sni=${HOST}&allowInsecure=${ALLOW_INSECURE}#Phantom"
-    PHANTOM_URI_QUIC="phantom://${PASSWORD}@${HOST}:443?type=quic&security=tls&sni=${HOST}&allowInsecure=${ALLOW_INSECURE}#Phantom-QUIC"
+    read_cert_pin "$CERT_FILE"
+    PHANTOM_URI=$(phantom_uri "$PASSWORD" tcp)
+    PHANTOM_URI_QUIC=$(phantom_uri "$PASSWORD" quic)
     TROJAN_URI="trojan://${PASSWORD}@${HOST}:443?security=tls&sni=${HOST}&allowInsecure=${ALLOW_INSECURE}#Phantom"
 
     echo ""
@@ -581,8 +582,7 @@ print_info() {
     echo ""
     echo "  Server  : $HOST:443"
     echo "  Password: $PASSWORD"
-    if [ "$ALLOW_INSECURE" = 1 ] && [ -f "$CERT_FILE" ]; then
-        CERT_PIN=$(openssl x509 -in "$CERT_FILE" -noout -fingerprint -sha256 | cut -d= -f2)
+    if [ -n "$CERT_PIN" ]; then
         echo "  Cert SHA-256 (client \"pinned_cert_sha256\", blocks MITM):"
         echo "    $CERT_PIN"
     fi
@@ -596,8 +596,7 @@ print_info() {
     echo ""
     echo -e "${GREEN}  Phantom URI — QUIC:${NC}"
     echo "  $PHANTOM_URI_QUIC"
-    echo -e "${YELLOW}  (for the bundled Go client, set transport=\"quic\" in its${NC}"
-    echo -e "${YELLOW}   config or pass --quic; the type= parameter mirrors this.)${NC}"
+    echo "  On your computer, run  phantom-client --import  and paste a link."
     echo ""
     if command -v qrencode &>/dev/null; then
         echo "  [Phantom QR Code]"
@@ -654,7 +653,8 @@ new_password() {
 }
 
 # Recover the deployment's HOST (domain or IP) and ALLOW_INSECURE flag
-# from the installed config. Sets globals HOST / ALLOW_INSECURE.
+# from the installed config. Sets globals HOST / ALLOW_INSECURE / CERT_PIN,
+# and LINK_TYPE / WS_PATH for the transport of the TCP port.
 # The cert path is the discriminator: Let's Encrypt path -> domain mode,
 # self-signed under $CONFIG_DIR -> IP mode.
 resolve_host_mode() {
@@ -683,6 +683,13 @@ resolve_host_mode() {
         HOST="$ip"
         ALLOW_INSECURE=1
     fi
+    read_cert_pin "$cert_file"
+
+    LINK_TYPE=tcp
+    if grep -qE '"transport"\s*:\s*"ws"' "$CONFIG_DIR/config.json" 2>/dev/null; then
+        LINK_TYPE=ws
+    fi
+    WS_PATH=$(grep -oP '"ws_path"\s*:\s*"\K[^"]+' "$CONFIG_DIR/config.json" 2>/dev/null || true)
 }
 
 # Parse the passwords array out of config.json into the global PASSWORDS_ARR.
@@ -742,6 +749,43 @@ reload_service() {
     fi
 }
 
+# Percent-encodes everything but the characters a URI never has to escape.
+urlencode() {
+    local LC_ALL=C s=$1 out="" c n i
+    for ((i = 0; i < ${#s}; i++)); do
+        c=${s:i:1}
+        case $c in
+            [a-zA-Z0-9._~-]) out+=$c ;;
+            *) printf -v n '%d' "'$c"; printf -v c '%%%02X' $((n & 255)); out+=$c ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# Sets CERT_PIN to the SHA-256 fingerprint of a self-signed certificate. A
+# client has no other way to tell the server from an impostor, so it refuses
+# a link without it.
+read_cert_pin() {
+    CERT_PIN=""
+    [ "$ALLOW_INSECURE" = 1 ] || return 0
+    CERT_PIN=$(openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f') || true
+    if [ -z "$CERT_PIN" ]; then
+        warn "Could not read the certificate $1: phantom-client will refuse the link."
+    fi
+}
+
+# Prints the phantom:// link for a password and a transport (tcp, ws, quic).
+# Reads HOST / ALLOW_INSECURE / CERT_PIN / WS_PATH from globals.
+phantom_uri() {
+    local host=$HOST params="type=$2" name="Phantom"
+    [[ $host == *:* ]] && host="[$host]"
+    [ "$2" = ws ] && params+="&path=$(urlencode "$WS_PATH")"
+    [ "$2" = quic ] && name="Phantom-QUIC"
+    params+="&security=tls&sni=${HOST}&allowInsecure=${ALLOW_INSECURE}"
+    [ -n "$CERT_PIN" ] && params+="&pinSHA256=${CERT_PIN}"
+    printf 'phantom://%s@%s:443?%s#%s' "$(urlencode "$1")" "$host" "$params" "$name"
+}
+
 # Shown under every trojan:// link.
 print_trojan_notice() {
     echo -e "${YELLOW}  Note: trojan:// support is temporary and may end at any time.${NC}"
@@ -749,13 +793,14 @@ print_trojan_notice() {
 }
 
 # Render a single (password -> URI + QR) block. Used by [4] Show users
-# after a user is added and during install. Reads HOST / ALLOW_INSECURE
-# from globals — caller must invoke resolve_host_mode first.
+# after a user is added and during install. The caller must invoke
+# resolve_host_mode first.
 print_uri_block() {
     local password=$1
     local index=$2
     local total=$3
-    local phantom_uri="phantom://${password}@${HOST}:443?type=tcp&security=tls&sni=${HOST}&allowInsecure=${ALLOW_INSECURE}#Phantom"
+    local uri
+    uri=$(phantom_uri "$password" "$LINK_TYPE")
     local trojan_uri="trojan://${password}@${HOST}:443?security=tls&sni=${HOST}&allowInsecure=${ALLOW_INSECURE}#Phantom"
 
     echo ""
@@ -766,10 +811,10 @@ print_uri_block() {
     echo "  Password : $password"
     echo ""
     echo -e "  ${GREEN}Phantom URI (recommended):${NC}"
-    echo "  $phantom_uri"
+    echo "  $uri"
     echo ""
     if command -v qrencode &>/dev/null; then
-        qrencode -t ANSIUTF8 "$phantom_uri"
+        qrencode -t ANSIUTF8 "$uri"
     fi
     echo ""
     echo -e "  ${YELLOW}Compatibility URI (temporary):${NC}"
@@ -803,10 +848,8 @@ show_users() {
         printf "  [%d] %s   (hash: %s)\n" "$i" "$pw" "$hash_prefix"
         i=$((i + 1))
     done
-    local ws_path
-    ws_path=$(grep -oP '"ws_path"\s*:\s*"\K[^"]+' "$CONFIG_DIR/config.json" 2>/dev/null || true)
-    if [ -n "$ws_path" ]; then
-        echo "  WS path: $ws_path   (only for transport \"ws\"; clients use the same path)"
+    if [ -n "$WS_PATH" ]; then
+        echo "  WS path: $WS_PATH   (only for transport \"ws\"; clients use the same path)"
     fi
 
     echo ""
@@ -992,7 +1035,8 @@ upgrade() {
     fix_permissions
     configure_sysctl
     install_service
-    info "Upgrade complete. Existing links and QR codes keep working."
+    info "Upgrade complete. Configured clients keep working. phantom-client can now"
+    info "import a phantom:// link; get a new one with [4] Show users."
     info "phantom-server now runs as the unprivileged '$PHANTOM_USER' user and resolves"
     info "targets over encrypted DNS only (Quad9, Cloudflare, AdGuard). To use other"
     info "servers, set encrypted_dns in $CONFIG_DIR/config.json and run:"

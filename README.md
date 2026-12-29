@@ -1,6 +1,6 @@
 # Phantom
 
-![Version](https://img.shields.io/badge/version-v3.1.1-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)
+![Version](https://img.shields.io/badge/version-v3.2.0-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)
 
 An encrypted proxy with its own protocol, `phantom://`, over TLS, WebSocket or
 HTTP/3 (QUIC).
@@ -25,7 +25,7 @@ HTTP/3 (QUIC).
   private network, an unprivileged service, signed releases.
 - **Live reload** of users and certificates, traffic metrics per user.
 
-257 MB/s on one stream (4 vCPUs, loopback); 28 KiB per idle connection.
+257 MB/s on one stream (loopback); 28 KiB per idle connection.
 
 ## Install
 
@@ -35,11 +35,28 @@ Debian / Ubuntu / CentOS, as root:
 bash <(curl -sL https://raw.githubusercontent.com/phantom-go/phantom/main/docs/install.sh)
 ```
 
-It prints your link and QR code. Run it again to upgrade, uninstall or manage
-users. Upgrading keeps users, passwords and certificates. phantom-client and
-phantom-server must both be 3.x. See the [Changelog](CHANGELOG.md).
+It prints your link and QR code. Run it again to upgrade, uninstall, manage
+users or see a link again. Upgrading keeps users, passwords and certificates.
+phantom-client and phantom-server must both be 3.x. See the
+[Changelog](CHANGELOG.md).
+
+## Connect
+
+Download phantom-client from the
+[releases](https://github.com/phantom-go/phantom/releases), then:
+
+```bash
+./phantom-client --import    # once: paste the phantom:// link; it is tried at once
+./phantom-client             # SOCKS5 proxy on 127.0.0.1:1080
+```
+
+The link contains your password; keep it private. For a self-signed certificate,
+links from installers before 3.2 are refused, because they do not contain its
+fingerprint. "Show users" in the current installer prints new ones.
 
 ## Configuration
+
+`--import` writes the client's file for you.
 
 Server:
 
@@ -69,8 +86,8 @@ Client:
 }
 ```
 
-With a self-signed certificate, add the fingerprint the installer prints.
-Without it, `verify: false` does not check who you are talking to.
+With a self-signed certificate, add its fingerprint (`--import` does). The
+client does not start with `verify: false` and no fingerprint.
 
 ```json
     "verify": false,

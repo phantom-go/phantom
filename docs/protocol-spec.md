@@ -2,7 +2,7 @@
 
 **Version**: 0.4 (Phantom 3.0)
 **Status**: Draft
-**Last Updated**: 2026-12-11
+**Last Updated**: 2026-12-29
 
 ---
 
@@ -20,8 +20,28 @@ phantom://password@host:port?params
 | `path` | string | WebSocket path for `type=ws`; must match the server's `ws_path` (the installer generates a random one) |
 | `security` | `tls` | Transport security (always enabled) |
 | `sni` | string | TLS SNI (Server Name Indication) hostname |
-| `allowInsecure` | `0`, `1` | Skip TLS certificate verification (`1` = skip) |
+| `allowInsecure` | `0`, `1` | `1` = do not verify the certificate against a CA; requires `pinSHA256` |
+| `pinSHA256` | 64 hex digits | SHA-256 of the server's certificate (the leaf, DER encoded) |
 | `fp` | `chrome`, `firefox`, `random` | TLS Client Hello fingerprint mimicking |
+
+Characters with a meaning in URIs are percent-encoded in `password` and in
+parameter values. Only `password`, `host` and `port` are required; `type`
+defaults to `tcp`. Clients ignore parameters they do not know, and the fragment
+(`#name`) is only a label.
+
+**Server authentication.** The client sends its password to whoever completes
+the TLS handshake, so a link must let it recognise the server:
+
+- With `pinSHA256`, a client MUST accept only a certificate with this
+  fingerprint.
+- With `allowInsecure=1` and no `pinSHA256`, a client MUST refuse the link. A
+  warning is not enough: the user has nothing to compare the certificate with.
+- With `allowInsecure=0` (the default) the certificate is verified against a CA,
+  and `pinSHA256`, if present, applies as well. Do not add it for a certificate
+  that is renewed automatically: the fingerprint changes with every renewal.
+
+A link contains the password. Clients should not take it as a command-line
+argument, write it to a log or repeat it in an error message.
 
 ### Examples
 
@@ -37,7 +57,7 @@ phantom://mypassword@example.com:443?type=quic&security=tls&sni=example.com
 
 **TCP mode with direct IP (self-signed certificate):**
 ```
-phantom://mypassword@1.2.3.4:443?type=tcp&security=tls&allowInsecure=1
+phantom://mypassword@1.2.3.4:443?type=tcp&security=tls&allowInsecure=1&pinSHA256=<64 hex digits>
 ```
 
 ---

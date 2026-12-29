@@ -5,7 +5,6 @@ import (
 	"io"
 	"net"
 	"testing"
-	"time"
 
 	"github.com/phantom-go/phantom/internal/testcert"
 	"github.com/phantom-go/phantom/internal/transport"
@@ -54,24 +53,26 @@ func BenchmarkTCPRelay(b *testing.B) {
 	b.SetBytes(int64(len(payload)))
 	b.ResetTimer()
 
+	buf := make([]byte, len(payload))
 	for i := 0; i < b.N; i++ {
 		stream, err := session.OpenStream()
 		if err != nil {
 			b.Fatal(err)
 		}
-
-		start := time.Now()
-		stream.Write(payload)
-		buf := make([]byte, len(payload))
-		io.ReadFull(stream, buf)
-		_ = time.Since(start)
-
+		if err := roundTrip(stream, payload, buf); err != nil {
+			b.Fatal(err)
+		}
 		stream.Close()
 	}
 }
 
-func BenchmarkQUICRelay(b *testing.B) {
-	b.Skip("QUIC loopback benchmark skipped")
+// roundTrip sends out and reads the echo into in.
+func roundTrip(s io.ReadWriter, out, in []byte) error {
+	if _, err := s.Write(out); err != nil {
+		return err
+	}
+	_, err := io.ReadFull(s, in)
+	return err
 }
 
 func BenchmarkConcurrentStreams(b *testing.B) {
@@ -118,15 +119,17 @@ func BenchmarkConcurrentStreams(b *testing.B) {
 	b.ResetTimer()
 
 	b.RunParallel(func(pb *testing.PB) {
+		buf := make([]byte, len(payload))
 		for pb.Next() {
 			stream, err := session.OpenStream()
 			if err != nil {
 				b.Error(err)
 				return
 			}
-			stream.Write(payload)
-			buf := make([]byte, len(payload))
-			io.ReadFull(stream, buf)
+			if err := roundTrip(stream, payload, buf); err != nil {
+				b.Error(err)
+				return
+			}
 			stream.Close()
 		}
 	})
@@ -177,14 +180,15 @@ func BenchmarkLatency(b *testing.B) {
 
 	b.ResetTimer()
 
+	out, in := []byte{1}, make([]byte, 1)
 	for i := 0; i < b.N; i++ {
 		stream, err := session.OpenStream()
 		if err != nil {
 			b.Fatal(err)
 		}
-		stream.Write([]byte{1})
-		buf := make([]byte, 1)
-		io.ReadFull(stream, buf)
+		if err := roundTrip(stream, out, in); err != nil {
+			b.Fatal(err)
+		}
 		stream.Close()
 	}
 }

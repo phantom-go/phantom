@@ -76,11 +76,11 @@ type ServerConfig struct {
 type ClientConfig struct {
 	ServerAddr     string `json:"server_addr"`
 	Password       string `json:"password"`
-	Target         string `json:"target"`
+	Target         string `json:"target,omitempty"`
 	Socks5Addr     string `json:"socks5_addr"`
-	TLSFingerprint string `json:"tls_fingerprint"`
-	Transport      string `json:"transport"` // "tcp", "quic", or "ws"
-	WSPath         string `json:"ws_path"`   // e.g., "/api/v1/stream"
+	TLSFingerprint string `json:"tls_fingerprint,omitempty"`
+	Transport      string `json:"transport,omitempty"` // "tcp", "quic", or "ws"
+	WSPath         string `json:"ws_path,omitempty"`   // e.g., "/api/v1/stream"
 
 	// Verify controls TLS certificate validation against the configured
 	// SNI. Default true.
@@ -103,7 +103,7 @@ type ClientConfig struct {
 	// route to the host. This guard catches the most common operator
 	// mistake; operators who legitimately want LAN access opt in
 	// explicitly.
-	AllowLANSocks5 bool `json:"allow_lan_socks5"`
+	AllowLANSocks5 bool `json:"allow_lan_socks5,omitempty"`
 
 	// SessionPoolSize controls how many underlying transport sessions
 	// (TLS+smux for tcp/ws, or quic.Conn for quic) the client keeps to the
@@ -126,7 +126,7 @@ type ClientConfig struct {
 	// Raising this above 1 trades a little stealth (the server sees several
 	// connections from one client) for throughput/availability. Leave it at
 	// 1 if blending in matters more than peak speed.
-	SessionPoolSize int `json:"session_pool_size"`
+	SessionPoolSize int `json:"session_pool_size,omitempty"`
 
 	// SessionGrowthThreshold is the per-session concurrent-stream count at
 	// or above which the pool will consider opening another session (only
@@ -140,7 +140,7 @@ type ClientConfig struct {
 	//     load, raising aggregate throughput at the cost of more visible
 	//     connections.
 	// Ignored when SessionPoolSize == 1 (the pool never grows past one).
-	SessionGrowthThreshold int `json:"session_growth_threshold"`
+	SessionGrowthThreshold int `json:"session_growth_threshold,omitempty"`
 
 	// PinnedCertSHA256 pins the server's leaf certificate by the SHA-256
 	// of its DER encoding (hex, colons optional — the format printed by
@@ -222,7 +222,27 @@ func InsecurePermissions(path string) bool {
 	return fi.Mode().Perm()&0o007 != 0
 }
 
-func LoadFromFile(path string) (*Config, error) {
+// LoadServer reads a server's configuration file.
+func LoadServer(path string) (*Config, error) {
+	cfg, err := load(path)
+	if err == nil && cfg.Server.Listen == "" {
+		return nil, fmt.Errorf("server.listen is required")
+	}
+	return cfg, err
+}
+
+// LoadClient reads a client's configuration file.
+func LoadClient(path string) (*Config, error) {
+	cfg, err := load(path)
+	if err == nil && cfg.Client.ServerAddr == "" {
+		return nil, fmt.Errorf("client.server_addr is required")
+	}
+	return cfg, err
+}
+
+// load reads and validates a file. One file may hold both sections, so load
+// accepts it without either; LoadServer and LoadClient require theirs.
+func load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -312,6 +332,12 @@ func (c *Config) Validate() error {
 			if _, err := decodePin(c.Client.PinnedCertSHA256); err != nil {
 				return err
 			}
+		} else if !c.Client.VerifyEnabled() {
+			// Anyone on the way could answer in the server's place and read
+			// the password and all traffic.
+			return fmt.Errorf(`client.verify is false and client.pinned_cert_sha256 is not set, so the server would not be verified: ` +
+				`set the fingerprint of its certificate, or move this file away and import a link with phantom-client --import ` +
+				`(run the installer on the server and choose "Show users" for both)`)
 		}
 		// Pool size defaults to 1 (single-session, zero extra signature).
 		if c.Client.SessionPoolSize == 0 {

@@ -3,6 +3,41 @@
 Format: [Keep a Changelog](https://keepachangelog.com/). Versions:
 [Semantic Versioning](https://semver.org/).
 
+## [3.2.0] - 2026-12-29
+
+Protocol unchanged (0.4): works with 3.0 and 3.1.
+
+### Breaking
+- phantom-client no longer starts with `verify: false` and no
+  `pinned_cert_sha256`. Add the fingerprint, or import a new link: run the
+  installer on the server and choose "Show users".
+
+### Added
+- `phantom-client --import`: paste a `phantom://` link. It is tried, and the
+  configuration file written. Until now no program could open these links.
+- Links carry the fingerprint of a self-signed certificate (`pinSHA256`).
+  Links without it, from older installers, are refused.
+- phantom-client says when the server does not accept the password.
+
+### Privacy
+- The server forgets the names it has looked up once they expire; they stayed in
+  its memory until 8192 others had been looked up.
+- Names of private networks (`.local`, `.lan`, `.internal`, `.home.arpa`,
+  names without a dot) and `.onion` are not sent to DNS operators.
+
+### Fixed
+- Sites whose name servers wrongly answer IPv6 queries with "no such name"
+  could not be opened.
+- After the server restarted or the connection was closed, every request over
+  TCP and WebSocket failed for up to a minute.
+- A request to an unreachable server failed only after up to 40 s, now 10 s.
+- A reload (SIGHUP) with an incomplete configuration locked out all users. It
+  now takes over the whole file, or nothing if there is an error in it.
+- A `ws_path` with a space or a brace ended the server at startup.
+- Installer: links for servers in WebSocket mode, for IPv6 addresses and for
+  passwords with special characters.
+- Less memory traffic for UDP in phantom-client.
+
 ## [3.1.1] - 2026-12-27
 
 ### Fixed

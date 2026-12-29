@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -122,5 +124,55 @@ func TestValidateClientLoopbackByDefault(t *testing.T) {
 	}
 	if err := c.Validate(); err != nil {
 		t.Errorf("Validate should accept loopback socks5: %v", err)
+	}
+}
+
+// ── LoadServer / LoadClient ─────────────────────────────────────────────────
+
+// A file without the program's own section is an error, not an empty
+// configuration: a server that reloaded one lost all its users.
+func TestLoadRequiresSection(t *testing.T) {
+	const server = `"server": {"listen": ":443", "passwords": ["pw"], "cert_file": "c", "key_file": "k"}`
+	const client = `"client": {"server_addr": "example.com:443", "password": "pw", "socks5_addr": "127.0.0.1:1080"}`
+	for _, tc := range []struct {
+		data           string
+		server, client bool
+	}{
+		{`{}`, false, false},
+		{`{` + server + `}`, true, false},
+		{`{` + client + `}`, false, true},
+		{`{` + server + `,` + client + `}`, true, true},
+		{`{"server": {"lisen": ":443", "passwords": ["pw"], "cert_file": "c", "key_file": "k"}}`, false, false},
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadServer(path); (err == nil) != tc.server {
+			t.Errorf("LoadServer(%s): %v", tc.data, err)
+		}
+		if _, err := LoadClient(path); (err == nil) != tc.client {
+			t.Errorf("LoadClient(%s): %v", tc.data, err)
+		}
+	}
+}
+
+// A client must be able to tell its server from an impostor.
+func TestClientRequiresServerIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		verify *bool
+		pin    string
+		ok     bool
+	}{
+		{nil, "", true},
+		{nil, testPin, true},
+		{new(bool), testPin, true},
+		{new(bool), "", false},
+	} {
+		c := Config{Client: ClientConfig{ServerAddr: "192.0.2.1:443", Password: "pw", Socks5Addr: DefaultSocks5Addr,
+			Verify: tc.verify, PinnedCertSHA256: tc.pin}}
+		if err := c.Validate(); (err == nil) != tc.ok {
+			t.Errorf("verify %v, pin %q: %v", c.Client.VerifyEnabled(), tc.pin, err)
+		}
 	}
 }
