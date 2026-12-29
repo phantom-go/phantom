@@ -46,6 +46,13 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           govulncheck ./...
 
+      - name: The same for the module tun
+        working-directory: tun
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          govulncheck ./...
+
   build-release:
     name: Build and Release Phantom
     needs: test

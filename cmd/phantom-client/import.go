@@ -12,6 +12,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -20,8 +21,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/phantom-go/phantom/client"
 	"github.com/phantom-go/phantom/internal/config"
-	"github.com/phantom-go/phantom/internal/protocol"
 )
 
 // importLink reads one phantom:// link from in, tries it with check and saves
@@ -68,44 +69,22 @@ func importLink(in io.Reader, out io.Writer, path string, check func(*config.Con
 	return nil
 }
 
-const checkTimeout = 10 * time.Second
+const checkTimeout = 20 * time.Second
 
-// checkServer connects to the server and makes sure that it accepts the
-// password. The server never confirms that by itself, so checkServer asks for a
-// connection to 0.0.0.0, an address the server refuses without contacting
-// anyone. Only a server that has accepted the password answers at all.
+// checkServer makes sure that the server can be reached and accepts the
+// password.
 func checkServer(cfg *config.Config) error {
-	passwordHash = protocol.HashPassword(cfg.Client.Password)
-	rejectedLog.allow(0) // the caller reports a refusal
-	dial := dialSmuxSession
-	if cfg.Client.Transport == "quic" {
-		dial = dialQUICSession
-	}
-	sess, err := dial(cfg)
+	settings := clientConfig(&cfg.Client)
+	settings.Logger = nil // the caller reports what goes wrong
+	c, err := client.New(settings)
 	if err != nil {
 		return err
 	}
-	defer sess.Close()
-	sess.Reserve(true)
-	st, err := sess.OpenStream()
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-	addr, err := protocol.ResolveAddress("0.0.0.0", 1)
-	if err != nil {
-		return err
-	}
-	if err := protocol.WriteRequest(st, &protocol.Request{Command: protocol.CmdConnect, Address: addr}); err != nil {
-		return err
-	}
-	if d, ok := st.(interface{ SetReadDeadline(time.Time) error }); ok {
-		_ = d.SetReadDeadline(time.Now().Add(checkTimeout))
-	}
-	if _, err := st.Read(make([]byte, 1)); err != io.EOF {
-		return err
-	}
-	return nil
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), checkTimeout)
+	defer cancel()
+	_, err = c.Ping(ctx)
+	return err
 }
 
 // isLink reports whether a command-line argument is a link.

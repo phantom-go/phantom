@@ -3,6 +3,44 @@
 Format: [Keep a Changelog](https://keepachangelog.com/). Versions:
 [Semantic Versioning](https://semver.org/).
 
+## [3.3.0] - 2026-12-29
+
+Protocol unchanged (0.4). Update phantom-server as well as phantom-client, in any
+order: the fix under Security is for both.
+
+### Security
+- What a connection sends while it is being ended could be replaced by what
+  another connection sends, on the server also one of another user. That took a
+  network that lets nothing through just then, over TCP or WebSocket; QUIC is not
+  affected. The contents of HTTPS are encrypted in themselves.
+
+### Added
+- Package `client`, for other Go programs: `phantom://` over TCP, WebSocket and
+  QUIC. phantom-client is now built on it. The API may still change.
+- Module `tun`: carries the traffic of a virtual network interface through
+  `client`, for apps that cover a whole device. No app uses it yet, and it is not
+  part of phantom-server or phantom-client.
+
+### Fixed
+- phantom-client: a few downloads that an app had stopped reading, such as
+  paused videos, blocked everything else: 5 or 6 over TCP and WebSocket, 2 over
+  QUIC. There is now room for more than 60. Over QUIC, new requests go to another
+  connection; what already runs beside such downloads may still have to wait.
+- phantom-client: a request failed when another connection to the server could
+  not be opened, even if there was room on the existing one.
+- phantom-client: nothing limited how long a request waited for a connection to
+  the server; now it fails after 30 s.
+- DNS: closing a connection to an operator that had gone could hold up other
+  lookups for 5 s.
+
+### Changed
+- phantom-client ends its connections when it is stopped (Ctrl-C, SIGTERM); the
+  server kept them for up to a minute.
+- phantom-client: at most 4096 connections of apps at a time, and no timers
+  while there is no connection to the server.
+- phantom-server: uploads that a target does not take may occupy 16 MiB per
+  connection, before 4 MiB; that many then no longer block the others.
+
 ## [3.2.1] - 2026-12-29
 
 ### Privacy

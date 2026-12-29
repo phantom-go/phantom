@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,9 +37,24 @@ func MuxConfig(version int) *smux.Config {
 	return cfg
 }
 
-// NewMuxSession initializes a client-side smux multiplexing session over a connection.
-func NewMuxSession(conn net.Conn) (*smux.Session, error) {
-	return smux.Client(conn, MuxConfig(ClientMuxVersion))
+// How much a session may hold of what its streams have not read yet. A stream
+// whose reader has stopped (a paused video, an app the system has suspended)
+// keeps up to MaxStreamBuffer here, and when the limit is reached nothing more
+// is read from the connection: every other stream stops as well. With 4 MiB, 5 or 6
+// paused downloads blocked everything. The memory is used only while there are
+// such streams. The limit is local: the peer does not learn it.
+const (
+	ClientReceiveBuffer = 64 << 20
+	ServerReceiveBuffer = 16 << 20 // stalled uploads are rare, and it is per user
+)
+
+// NewMuxSession initializes a client-side smux multiplexing session over a
+// connection. It holds up to buffer bytes, normally ClientReceiveBuffer, that its
+// streams have not read.
+func NewMuxSession(conn net.Conn, buffer int) (*smux.Session, error) {
+	cfg := MuxConfig(ClientMuxVersion)
+	cfg.MaxReceiveBuffer = buffer
+	return smux.Client(conn, cfg)
 }
 
 // NewMuxSessionVersion is NewMuxSession with an explicit smux protocol version.
@@ -60,8 +76,12 @@ func AcceptMuxSession(conn net.Conn) (*smux.Session, error) {
 // per connection keeps the server tolerant of v1 peers at no cost.
 func AcceptMuxSessionVersion(conn net.Conn, firstByte byte) (*smux.Session, error) {
 	switch firstByte {
-	case 1, 2:
-		return smux.Server(conn, MuxConfig(int(firstByte)))
+	case 1: // no limit per stream, so the session's is all there is
+		return smux.Server(conn, MuxConfig(1))
+	case 2:
+		cfg := MuxConfig(2)
+		cfg.MaxReceiveBuffer = ServerReceiveBuffer
+		return smux.Server(conn, cfg)
 	default:
 		return nil, ErrUnknownMuxVersion
 	}
@@ -103,7 +123,23 @@ func (s *MuxStream) Read(b []byte) (int, error) {
 	if err == io.EOF {
 		s.ended.Store(true)
 	}
-	return n, err
+	return n, deadlineError(err)
+}
+
+// Write may still read b after it has returned an error: smux leaves a frame that
+// has timed out in its queue. b must not be used for anything else then.
+func (s *MuxStream) Write(b []byte) (int, error) {
+	n, err := s.Stream.Write(b)
+	return n, deadlineError(err)
+}
+
+// deadlineError replaces smux's own timeout error by the one that net.Conn
+// promises.
+func deadlineError(err error) error {
+	if err == smux.ErrTimeout {
+		return os.ErrDeadlineExceeded
+	}
+	return err
 }
 
 // Close closes the stream. The error includes a failure to tell the peer.

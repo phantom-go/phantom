@@ -43,7 +43,7 @@ func BenchmarkTCPRelay(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	session, err := transport.NewMuxSession(conn)
+	session, err := transport.NewMuxSession(conn, transport.ClientReceiveBuffer)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func BenchmarkConcurrentStreams(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	session, err := transport.NewMuxSession(conn)
+	session, err := transport.NewMuxSession(conn, transport.ClientReceiveBuffer)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func BenchmarkLatency(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	session, err := transport.NewMuxSession(conn)
+	session, err := transport.NewMuxSession(conn, transport.ClientReceiveBuffer)
 	if err != nil {
 		b.Fatal(err)
 	}

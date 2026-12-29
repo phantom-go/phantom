@@ -86,7 +86,7 @@ func TestMuxHelpersAgree(t *testing.T) {
 		}
 		io.Copy(st, st)
 	}()
-	sess, err := NewMuxSession(cli)
+	sess, err := NewMuxSession(cli, ClientReceiveBuffer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestMuxHelpersAgree(t *testing.T) {
 func TestMuxStreamAbandoned(t *testing.T) {
 	a, b := net.Pipe()
 	ca, cb := NewCoalesceConn(a), NewCoalesceConn(b)
-	cli, err := NewMuxSession(ca)
+	cli, err := NewMuxSession(ca, ClientReceiveBuffer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestMuxStreamCloseReportsFailure(t *testing.T) {
 	a, b := net.Pipe()
 	defer b.Close()
 	go io.Copy(io.Discard, b)
-	sess, err := NewMuxSession(a)
+	sess, err := NewMuxSession(a, ClientReceiveBuffer)
 	if err != nil {
 		t.Fatal(err)
 	}

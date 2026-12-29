@@ -8,9 +8,10 @@
 // even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
 // PURPOSE. See the GNU AGPL <https://www.gnu.org/licenses/> for details.
 
-package main
+package client
 
 import (
+	"context"
 	"errors"
 	"io"
 	"sync"
@@ -28,14 +29,16 @@ type fakeStream struct {
 	once   sync.Once
 }
 
-func (s *fakeStream) Read(p []byte) (int, error)  { return 0, io.EOF }
-func (s *fakeStream) Write(p []byte) (int, error) { return len(p), nil }
+func (s *fakeStream) Read(p []byte) (int, error)       { return 0, io.EOF }
+func (s *fakeStream) Write(p []byte) (int, error)      { return len(p), nil }
+func (s *fakeStream) SetReadDeadline(time.Time) error  { return nil }
+func (s *fakeStream) SetWriteDeadline(time.Time) error { return nil }
 func (s *fakeStream) Close() error {
 	s.once.Do(func() { s.parent.live.Add(-1) })
 	return nil
 }
 
-// fakeSession is an in-process pooledSession. It needs no network, so the
+// fakeSession is an in-process session. It needs no network, so the
 // pool can be exercised under -race without real TLS/QUIC. healthy is toggled
 // to simulate a dropped connection; openErr forces OpenStream failures.
 type fakeSession struct {
@@ -54,7 +57,7 @@ func newFakeSession(id int) *fakeSession {
 	return s
 }
 
-func (s *fakeSession) OpenStream() (io.ReadWriteCloser, error) {
+func (s *fakeSession) OpenStream(context.Context) (stream, error) {
 	if s.openErr.Load() || !s.healthy.Load() {
 		s.live.Add(-1)
 		return nil, errors.New("fake session: open failed")
@@ -74,14 +77,14 @@ func (s *fakeSession) Reserve(force bool) bool {
 }
 func (s *fakeSession) Close() error { s.closed.Store(true); return nil }
 
-// dialerFactory returns a dialFn that hands out fresh fakeSessions and records
+// dialerFactory returns a func(context.Context) (session, error) that hands out fresh fakeSessions and records
 // how many dials happened. An optional delay simulates a slow handshake so the
 // "dial happens with the lock released" property can be probed.
-func dialerFactory(delay time.Duration) (dialFn, *atomic.Int64, *[]*fakeSession, *sync.Mutex) {
+func dialerFactory(delay time.Duration) (func(context.Context) (session, error), *atomic.Int64, *[]*fakeSession, *sync.Mutex) {
 	var dials atomic.Int64
 	var mu sync.Mutex
 	var created []*fakeSession
-	fn := func() (pooledSession, error) {
+	fn := func(context.Context) (session, error) {
 		n := int(dials.Add(1))
 		if delay > 0 {
 			time.Sleep(delay)
@@ -102,11 +105,11 @@ func dialerFactory(delay time.Duration) (dialFn, *atomic.Int64, *[]*fakeSession,
 // behaviour, zero extra connections.
 func TestPoolSingleSessionReuse(t *testing.T) {
 	dial, dials, _, _ := dialerFactory(0)
-	p := newSessionPool(1, 16, dial)
+	p := newPool(1, 1, 16, time.Minute, dial)
 	defer p.Close()
 
 	for i := 0; i < 50; i++ {
-		st, err := p.OpenStream()
+		st, err := p.OpenStream(context.Background())
 		if err != nil {
 			t.Fatalf("OpenStream %d: %v", i, err)
 		}
@@ -122,11 +125,11 @@ func TestPoolSingleSessionReuse(t *testing.T) {
 // one session.
 func TestPoolNoGrowthBelowThreshold(t *testing.T) {
 	dial, dials, _, _ := dialerFactory(0)
-	p := newSessionPool(4, 8, dial)
+	p := newPool(4, 4, 8, time.Minute, dial)
 	defer p.Close()
 
 	for i := 0; i < 100; i++ {
-		st, err := p.OpenStream()
+		st, err := p.OpenStream(context.Background())
 		if err != nil {
 			t.Fatalf("OpenStream %d: %v", i, err)
 		}
@@ -143,16 +146,17 @@ func TestPoolNoGrowthBelowThreshold(t *testing.T) {
 func TestPoolGrowsUnderLoad(t *testing.T) {
 	const maxSize, threshold = 3, 5
 	dial, dials, _, _ := dialerFactory(0)
-	p := newSessionPool(maxSize, threshold, dial)
+	p := newPool(maxSize, maxSize, threshold, time.Minute, dial)
 	defer p.Close()
 
 	var held []io.ReadWriteCloser
 	for i := 0; i < threshold*maxSize+10; i++ {
-		st, err := p.OpenStream()
+		st, err := p.OpenStream(context.Background())
 		if err != nil {
 			t.Fatalf("OpenStream %d: %v", i, err)
 		}
-		held = append(held, st) // keep open to build up load
+		held = append(held, st)      // keep open to build up load
+		time.Sleep(time.Millisecond) // the pool grows in the background
 	}
 	got := dials.Load()
 	if got < 2 {
@@ -170,11 +174,11 @@ func TestPoolGrowsUnderLoad(t *testing.T) {
 // replaced on the next OpenStream rather than handed out.
 func TestPoolPrunesDeadSession(t *testing.T) {
 	dial, dials, created, mu := dialerFactory(0)
-	p := newSessionPool(2, 16, dial)
+	p := newPool(2, 2, 16, time.Minute, dial)
 	defer p.Close()
 
 	// Force the first session to exist.
-	st, err := p.OpenStream()
+	st, err := p.OpenStream(context.Background())
 	if err != nil {
 		t.Fatalf("initial OpenStream: %v", err)
 	}
@@ -189,7 +193,7 @@ func TestPoolPrunesDeadSession(t *testing.T) {
 	mu.Unlock()
 
 	// Next open must prune the dead one and dial a replacement.
-	st2, err := p.OpenStream()
+	st2, err := p.OpenStream(context.Background())
 	if err != nil {
 		t.Fatalf("OpenStream after death: %v", err)
 	}
@@ -203,7 +207,7 @@ func TestPoolPrunesDeadSession(t *testing.T) {
 // -race to surface data races in pickLocked/pruneLocked/dialing handling.
 func TestPoolConcurrentOpenClose(t *testing.T) {
 	dial, _, _, _ := dialerFactory(0)
-	p := newSessionPool(4, 8, dial)
+	p := newPool(4, 4, 8, time.Minute, dial)
 	defer p.Close()
 
 	const workers, perWorker = 32, 200
@@ -214,7 +218,7 @@ func TestPoolConcurrentOpenClose(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < perWorker; i++ {
-				st, err := p.OpenStream()
+				st, err := p.OpenStream(context.Background())
 				if err != nil {
 					failures.Add(1)
 					continue
@@ -237,11 +241,11 @@ func TestPoolConcurrentOpenClose(t *testing.T) {
 // quickly even while a second (slow) dial may be in flight.
 func TestPoolSlowDialDoesNotSerialize(t *testing.T) {
 	dial, _, _, _ := dialerFactory(100 * time.Millisecond)
-	p := newSessionPool(4, 1, dial) // threshold=1 makes growth eager
+	p := newPool(4, 4, 1, time.Minute, dial) // threshold=1 makes growth eager
 	defer p.Close()
 
 	// Prime one session (pays one slow dial).
-	st, err := p.OpenStream()
+	st, err := p.OpenStream(context.Background())
 	if err != nil {
 		t.Fatalf("prime: %v", err)
 	}
@@ -258,7 +262,7 @@ func TestPoolSlowDialDoesNotSerialize(t *testing.T) {
 	for i := 0; i < n; i++ {
 		go func() {
 			defer wg.Done()
-			s, err := p.OpenStream()
+			s, err := p.OpenStream(context.Background())
 			if err == nil {
 				s.Close()
 			}
@@ -278,9 +282,9 @@ func TestPoolSlowDialDoesNotSerialize(t *testing.T) {
 // subsequent OpenStream simply redials rather than panicking.
 func TestPoolCloseReleasesSessions(t *testing.T) {
 	dial, _, created, mu := dialerFactory(0)
-	p := newSessionPool(2, 16, dial)
+	p := newPool(2, 2, 16, time.Minute, dial)
 
-	st, err := p.OpenStream()
+	st, err := p.OpenStream(context.Background())
 	if err != nil {
 		t.Fatalf("OpenStream: %v", err)
 	}
@@ -301,7 +305,7 @@ func TestPoolCloseReleasesSessions(t *testing.T) {
 // pool must trigger exactly one handshake, not one per caller.
 func TestPoolColdStartDialsOnce(t *testing.T) {
 	dial, dials, _, _ := dialerFactory(50 * time.Millisecond)
-	p := newSessionPool(1, 16, dial)
+	p := newPool(1, 1, 16, time.Minute, dial)
 	defer p.Close()
 
 	var wg sync.WaitGroup
@@ -311,7 +315,7 @@ func TestPoolColdStartDialsOnce(t *testing.T) {
 	for i := 0; i < n; i++ {
 		go func() {
 			defer wg.Done()
-			st, err := p.OpenStream()
+			st, err := p.OpenStream(context.Background())
 			if err != nil {
 				failures.Add(1)
 				return
@@ -331,9 +335,9 @@ func TestPoolColdStartDialsOnce(t *testing.T) {
 // Idle sessions are closed after idleTimeout and transparently re-dialled.
 func TestPoolClosesIdleSessions(t *testing.T) {
 	dial, dials, _, _ := dialerFactory(0)
-	p := newSessionPool(1, 16, dial).withIdleTimeout(50 * time.Millisecond)
+	p := newPool(1, 1, 16, 50*time.Millisecond, dial)
 	defer p.Close()
-	st, err := p.OpenStream()
+	st, err := p.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +351,7 @@ func TestPoolClosesIdleSessions(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("idle session not closed: %d left", n)
 	}
-	if st, err := p.OpenStream(); err != nil {
+	if st, err := p.OpenStream(context.Background()); err != nil {
 		t.Fatalf("re-dial after idle close: %v", err)
 	} else {
 		st.Close()
@@ -360,9 +364,9 @@ func TestPoolClosesIdleSessions(t *testing.T) {
 // A session that is carrying a stream is never closed as idle.
 func TestPoolKeepsBusySessions(t *testing.T) {
 	dial, _, _, _ := dialerFactory(0)
-	p := newSessionPool(1, 16, dial).withIdleTimeout(time.Millisecond)
+	p := newPool(1, 1, 16, time.Millisecond, dial)
 	defer p.Close()
-	st, _ := p.OpenStream()
+	st, _ := p.OpenStream(context.Background())
 	defer st.Close()
 	p.mu.Lock()
 	p.closeIdleLocked(time.Now())
@@ -379,7 +383,7 @@ func TestPoolKeepsBusySessions(t *testing.T) {
 func TestPoolShortStreamsKeepSessionAlive(t *testing.T) {
 	const idle = 5 * time.Minute
 	dial, dials, _, _ := dialerFactory(0)
-	p := newSessionPool(1, 16, dial).withIdleTimeout(idle)
+	p := newPool(1, 1, 16, idle, dial)
 	defer p.Close()
 	check := func(at time.Time) int {
 		p.mu.Lock()
@@ -389,7 +393,7 @@ func TestPoolShortStreamsKeepSessionAlive(t *testing.T) {
 	}
 	now := time.Now()
 	for i := 0; i < 40; i++ { // ten minutes of short streams
-		st, err := p.OpenStream()
+		st, err := p.OpenStream(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -405,32 +409,31 @@ func TestPoolShortStreamsKeepSessionAlive(t *testing.T) {
 	}
 }
 
-// A session whose handshake finishes after Close must not outlive the pool,
-// and a closed pool dials no more.
+// A session whose handshake finishes although Close has cancelled it does not
+// outlive the pool, and a closed pool dials no more.
 func TestPoolCloseDuringDial(t *testing.T) {
-	started, finish := make(chan struct{}), make(chan struct{})
+	started := make(chan struct{})
 	sess := newFakeSession(1)
 	var dials atomic.Int64
-	p := newSessionPool(1, 16, func() (pooledSession, error) {
+	p := newPool(1, 1, 16, time.Minute, func(ctx context.Context) (session, error) {
 		dials.Add(1)
 		close(started)
-		<-finish
+		<-ctx.Done()
 		return sess, nil
 	})
 	errs := make(chan error, 2)
-	open := func() { _, err := p.OpenStream(); errs <- err }
+	open := func() { _, err := p.OpenStream(context.Background()); errs <- err }
 	go open()
 	<-started
 	go open() // waits for the dial in flight, or finds the pool closed
 	p.Close()
-	close(finish)
-	for i := 0; i < 2; i++ {
-		if err := <-errs; !errors.Is(err, errPoolClosed) {
-			t.Errorf("OpenStream: %v, want errPoolClosed", err)
-		}
-	}
 	if !sess.closed.Load() {
 		t.Error("session dialled during Close was left open")
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errs; !errors.Is(err, ErrClosed) {
+			t.Errorf("OpenStream: %v, want ErrClosed", err)
+		}
 	}
 	if n := dials.Load(); n != 1 {
 		t.Errorf("%d dials, want 1", n)
@@ -443,7 +446,7 @@ func TestPoolOpensMoreWhenFull(t *testing.T) {
 	const limit, requests = 90, 500
 	var mu sync.Mutex
 	var created []*fakeSession
-	p := newSessionPool(1, 16, func() (pooledSession, error) {
+	p := newPool(1, 16, 16, time.Minute, func(context.Context) (session, error) {
 		time.Sleep(20 * time.Millisecond)
 		s := newFakeSession(0)
 		s.limit = limit
@@ -457,7 +460,7 @@ func TestPoolOpensMoreWhenFull(t *testing.T) {
 	var wg sync.WaitGroup
 	for range requests {
 		wg.Go(func() {
-			st, err := p.OpenStream()
+			st, err := p.OpenStream(context.Background())
 			if err != nil {
 				t.Error(err)
 				return
@@ -471,7 +474,7 @@ func TestPoolOpensMoreWhenFull(t *testing.T) {
 		t.Errorf("%d sessions, want %d", len(created), want)
 	}
 	for i, s := range created {
-		if n := s.live.Load(); n > limit+1 { // the caller that dialled comes on top
+		if n := s.live.Load(); n > limit {
 			t.Errorf("session %d has %d streams, limit %d", i, n, limit)
 		}
 	}
@@ -483,7 +486,7 @@ func TestPoolOpensMoreWhenFull(t *testing.T) {
 	// extra ones fall idle and are closed.
 	before := created[0].opened.Load()
 	for range 50 {
-		st, err := p.OpenStream()
+		st, err := p.OpenStream(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -505,36 +508,37 @@ func TestPoolOpensMoreWhenFull(t *testing.T) {
 
 // Even full sessions have an upper limit; beyond it a stream waits for a place.
 func TestPoolExtraSessionLimit(t *testing.T) {
+	const most = 5
 	var dials atomic.Int64
-	p := newSessionPool(1, 16, func() (pooledSession, error) {
+	p := newPool(2, most, 16, time.Minute, func(context.Context) (session, error) {
 		dials.Add(1)
 		s := newFakeSession(0)
 		s.limit = 1
 		return s, nil
 	})
 	defer p.Close()
-	for range 3 * (maxExtraSessions + 1) {
-		if _, err := p.OpenStream(); err != nil {
+	for range 3 * most {
+		if _, err := p.OpenStream(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if n := dials.Load(); n != maxExtraSessions+1 {
-		t.Errorf("%d sessions, want %d", n, maxExtraSessions+1)
+	if n := dials.Load(); n != most {
+		t.Errorf("%d sessions, want %d", n, most)
 	}
 }
 
 // A reservation ends with the stream, also with one that could not be opened.
 func TestPoolReservationsEnd(t *testing.T) {
 	s := newFakeSession(1)
-	p := newSessionPool(1, 16, func() (pooledSession, error) { return s, nil })
+	p := newPool(1, 1, 16, time.Minute, func(context.Context) (session, error) { return s, nil })
 	defer p.Close()
-	st, err := p.OpenStream()
+	st, err := p.OpenStream(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
 	s.openErr.Store(true)
-	if _, err := p.OpenStream(); err == nil {
+	if _, err := p.OpenStream(context.Background()); err == nil {
 		t.Fatal("opened a stream on a session that refuses")
 	}
 	if n := s.NumStreams(); n != 0 {

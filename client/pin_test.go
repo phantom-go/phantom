@@ -1,8 +1,10 @@
-package main
+package client
 
 import (
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
+	"errors"
 	"testing"
 
 	"github.com/phantom-go/phantom/internal/testcert"
@@ -31,15 +33,19 @@ func pinServer(t *testing.T) (string, []byte) {
 func TestUTLSPinning(t *testing.T) {
 	addr, good := pinServer(t)
 	for _, fp := range []string{"HelloChrome_Auto", "HelloFirefox_Auto", "HelloRandomized"} {
-		if c, err := dialUTLS(addr, fp, false, good, nil); err != nil {
-			t.Errorf("%s: correct pin rejected: %v", fp, err)
-		} else {
-			c.Close()
+		dial := func(pin []byte) error {
+			c := newClient(t, Config{Server: addr, Password: "pw", Fingerprint: fp, SkipVerify: true, PinnedCertSHA256: hex.EncodeToString(pin)})
+			conn, err := c.dialUTLS(t.Context(), nil)
+			if err == nil {
+				conn.Close()
+			}
+			return err
 		}
-		bad := make([]byte, 32)
-		if c, err := dialUTLS(addr, fp, false, bad, nil); err == nil {
-			c.Close()
-			t.Errorf("%s: WRONG pin accepted", fp)
+		if err := dial(good); err != nil {
+			t.Errorf("%s: correct pin rejected: %v", fp, err)
+		}
+		if err := dial(make([]byte, 32)); !errors.Is(err, ErrPinMismatch) {
+			t.Errorf("%s: wrong pin: %v", fp, err)
 		}
 	}
 }

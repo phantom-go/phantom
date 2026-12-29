@@ -19,6 +19,7 @@
 package relay
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -103,24 +104,38 @@ func (s *pipeState) active() {
 	if !s.until.CompareAndSwap(until, at+int64(d)) {
 		return // the other direction is doing it
 	}
+	s.setDeadlines(now.Add(d))
+	if s.stopped.Load() { // meanwhile: what stop has set must not be undone
+		s.setDeadlines(now)
+	}
+}
+
+func (s *pipeState) setDeadlines(t time.Time) {
 	for _, e := range s.ends {
 		if c, ok := e.(deadliner); ok {
-			_ = c.SetDeadline(now.Add(d))
+			_ = c.SetDeadline(t)
 		}
 	}
+}
+
+// stop ends both directions, whatever they are waiting for.
+func (s *pipeState) stop() {
+	s.stopped.Store(true)
+	s.setDeadlines(time.Now())
 }
 
 func (s *pipeState) idleFor() time.Duration {
 	return time.Since(s.start) - time.Duration(s.last.Load())
 }
 
-// Pipe copies a->b and b->a concurrently until both directions finish and
-// returns the byte counts. idle <= 0 disables the idle timeout; otherwise a
-// pipe silent in both directions ends after idle to 1.5 x idle. Pipe does not
-// close a or b; the caller owns their lifetimes.
-func Pipe(a, b io.ReadWriter, idle time.Duration) (aToB, bToA int64) {
+// Pipe copies a->b and b->a concurrently until both directions finish or ctx
+// ends, and returns the byte counts. idle <= 0 disables the idle timeout;
+// otherwise a pipe silent in both directions ends after idle to 1.5 x idle. Pipe
+// does not close a or b; the caller owns their lifetimes.
+func Pipe(ctx context.Context, a, b io.ReadWriter, idle time.Duration) (aToB, bToA int64) {
 	st := &pipeState{idle: idle, ends: [2]io.ReadWriter{a, b}, start: time.Now()}
 	st.active()
+	defer context.AfterFunc(ctx, st.stop)()
 
 	done := make(chan int64, 1)
 	go func() { done <- pump(b, a, st) }()
@@ -134,7 +149,11 @@ func pump(dst io.Writer, src io.Reader, st *pipeState) int64 {
 	small := smallPool.Get().(*[]byte)
 	var big *[]byte
 	buf := *small
+	held := false // by a writer that failed
 	defer func() {
+		if held {
+			return
+		}
 		if big != nil {
 			PutBuffer(big)
 		} else {
@@ -157,6 +176,10 @@ func pump(dst io.Writer, src io.Reader, st *pipeState) int64 {
 			nw, werr := writeFull(dst, buf[:n])
 			total += int64(nw)
 			if werr != nil {
+				// A stream of smux may still read the buffer after a timeout.
+				// In the pool it would go to another connection, maybe of
+				// another user, whose data would then be sent on this one.
+				held = true
 				break
 			}
 			if big == nil && n == len(buf) {

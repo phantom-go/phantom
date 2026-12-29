@@ -11,6 +11,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"log/slog"
 	"net"
@@ -82,7 +83,7 @@ func doFallback(conn net.Conn, remoteAddr net.Addr, alpn string) {
 	defer remote.Close()
 
 	log.Debug("fallback connection", "from", remoteAddr, "alpn", alpn)
-	relay.Pipe(conn, remote, fallbackIdleTimeout)
+	relay.Pipe(context.Background(), conn, remote, fallbackIdleTimeout)
 }
 
 // httpFallback serves non-Phantom HTTP requests (WebSocket mode, HTTP/3)

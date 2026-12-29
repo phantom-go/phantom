@@ -12,6 +12,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -283,7 +284,7 @@ func dialTarget(target string, u *user) (net.Conn, error) {
 
 // relayTo pipes conn <-> remote and accounts the traffic to u.
 func relayTo(conn, remote net.Conn, u *user) {
-	sent, recv := relay.Pipe(conn, remote, relayIdleTimeout)
+	sent, recv := relay.Pipe(context.Background(), conn, remote, relayIdleTimeout)
 	u.stats.Sent.Add(uint64(sent))
 	u.stats.Received.Add(uint64(recv))
 }

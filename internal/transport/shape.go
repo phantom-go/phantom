@@ -45,8 +45,9 @@ type ShapeConn struct {
 	rwc    io.ReadWriteCloser
 	client bool
 
-	wmu    sync.Mutex
-	writes int
+	wmu      sync.Mutex
+	writes   int
+	writeErr error // a failed frame cannot be restarted on this stream
 
 	// Read progress, complete enough to resume after any error: a read
 	// deadline can expire anywhere inside a frame and the relay may go on.
@@ -92,6 +93,9 @@ func responseSize() int { return logUniform(8000, 64000) }
 func (c *ShapeConn) Write(b []byte) (int, error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
 	written := 0
 	for len(b) > 0 && c.writes < ShapedWrites {
 		chunk := b[:min(len(b), maxShapeChunk)]
@@ -100,7 +104,12 @@ func (c *ShapeConn) Write(b []byte) (int, error) {
 		binary.BigEndian.PutUint16(frame[0:2], uint16(len(chunk)))
 		binary.BigEndian.PutUint16(frame[2:4], uint16(pad))
 		copy(frame[4:], chunk)
-		if _, err := c.rwc.Write(frame); err != nil {
+		n, err := c.rwc.Write(frame)
+		if n != len(frame) && err == nil {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			c.writeErr = err
 			return written, err
 		}
 		c.writes++
@@ -123,20 +132,13 @@ func (c *ShapeConn) Read(p []byte) (int, error) {
 			}
 			n, err := c.rwc.Read(p)
 			c.dataLen -= n
-			if err == io.EOF && c.dataLen > 0 {
+			if err == io.EOF && (c.dataLen > 0 || c.padLen > 0) {
 				err = io.ErrUnexpectedEOF
 			}
 			return n, err
 		}
-		if c.padLen > 0 {
-			n, err := io.CopyN(io.Discard, c.rwc, int64(c.padLen))
-			c.padLen -= int(n)
-			if c.padLen > 0 {
-				if err == io.EOF {
-					err = io.ErrUnexpectedEOF
-				}
-				return 0, err
-			}
+		if err := c.SkipPadding(); err != nil {
+			return 0, err
 		}
 		if c.reads >= ShapedWrites {
 			return c.rwc.Read(p)
@@ -154,6 +156,26 @@ func (c *ShapeConn) Read(p []byte) (int, error) {
 		c.dataLen = int(binary.BigEndian.Uint16(c.hdr[0:2]))
 		c.padLen = int(binary.BigEndian.Uint16(c.hdr[2:4]))
 	}
+}
+
+// AtPadding reports whether padding comes next.
+func (c *ShapeConn) AtPadding() bool { return c.dataLen == 0 && c.padLen > 0 }
+
+// SkipPadding reads and discards the padding that comes next, if any. Read does
+// so by itself. Like Read, it is not safe for concurrent use.
+func (c *ShapeConn) SkipPadding() error {
+	if !c.AtPadding() {
+		return nil
+	}
+	n, err := io.CopyN(io.Discard, c.rwc, int64(c.padLen))
+	c.padLen -= int(n)
+	if c.padLen == 0 {
+		return nil
+	}
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 func (c *ShapeConn) Close() error { return c.rwc.Close() }

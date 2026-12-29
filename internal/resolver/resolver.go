@@ -289,7 +289,7 @@ func (d *Encrypted) LookupNetIP(ctx context.Context, host string) ([]netip.Addr,
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return []netip.Addr{netip.MustParseAddr("::1"), netip.MustParseAddr("127.0.0.1")}, nil
 	}
-	if !public(host) {
+	if !Public(host) {
 		return nil, ErrNotFound
 	}
 
@@ -339,9 +339,9 @@ func (d *Encrypted) LookupNetIP(ctx context.Context, host string) ([]netip.Addr,
 // is what many routers use).
 var localDomains = []string{"local", "internal", "home.arpa", "lan", "onion", "alt"}
 
-// public reports whether host can have an address in the public DNS: it is a
+// Public reports whether host can have an address in the public DNS: it is a
 // well-formed name of at least two labels and not in one of localDomains.
-func public(host string) bool {
+func Public(host string) bool {
 	if len(host) > 253 || !strings.Contains(host, ".") {
 		return false
 	}
@@ -566,22 +566,13 @@ func (d *Encrypted) query(ctx context.Context, host string, qt dnsmessage.Type) 
 	defer hedge.Stop()
 	due := false // hedgeDelay has passed since the last endpoint was asked
 	for pending > 0 {
-		// An answer that has arrived comes before the timer: asking one more
-		// operator would tell it the name for nothing.
 		var a answer
-		select {
-		case a = <-answers:
-		default:
-			if due {
-				due = false
-				ask()
+		var ok bool
+		if a, due, ok = nextAnswer(ctx, answers, hedge.C, due, ask); !ok {
+			if first.order == total { // no failure reported, so no answer at all
+				first = answer{ep: start, err: ctx.Err()}
 			}
-			select {
-			case <-hedge.C:
-				due = true
-				continue
-			case a = <-answers:
-			}
+			break
 		}
 		pending--
 		if a.err == nil {
@@ -617,6 +608,33 @@ func (d *Encrypted) query(ctx context.Context, host string, qt dnsmessage.Type) 
 		}
 	}
 	return answer{}, fmt.Errorf("%s: %w (attempts started: %d of %d)", d.endpoints[first.ep], first.err, asked, total)
+}
+
+// nextAnswer waits for the next answer, or for ctx to end (then ok is false).
+// Meanwhile it calls ask whenever tick fires. An answer that has arrived comes
+// first: asking one more operator would tell it the name for nothing. due says
+// that tick has fired and ask is still to be called; it is carried from one
+// call to the next.
+func nextAnswer(ctx context.Context, answers <-chan answer, tick <-chan time.Time, due bool, ask func()) (a answer, stillDue, ok bool) {
+	for {
+		select {
+		case a = <-answers:
+			return a, due, true
+		default:
+		}
+		if due {
+			due = false
+			ask()
+		}
+		select {
+		case a = <-answers:
+			return a, due, true
+		case <-tick:
+			due = true
+		case <-ctx.Done():
+			return answer{}, due, false
+		}
+	}
 }
 
 func (d *Encrypted) ask(ctx context.Context, order, ep int, name dnsmessage.Name, qt dnsmessage.Type) answer {
@@ -664,7 +682,7 @@ func (d *Encrypted) exchangeDoT(ctx context.Context, ep *endpoint, query []byte)
 			d.putIdle(conn)
 			return resp, nil
 		}
-		conn.Close()
+		go conn.Close() // see closeAll
 		if !reused || ctx.Err() != nil {
 			return nil, err
 		}
@@ -728,17 +746,27 @@ func (d *Encrypted) dial(ctx context.Context, addr, name string, protos ...strin
 	return c.(*tls.Conn), nil
 }
 
+// closeAll closes connections in the background: TLS says goodbye first, which
+// takes seconds if the server has gone. No lookup waits for that.
+func closeAll(conns []idleConn) {
+	for _, c := range conns {
+		go c.Close()
+	}
+}
+
 func (d *Encrypted) closeOldIdle() {
 	d.idleMu.Lock()
 	defer d.idleMu.Unlock()
 	now := time.Now()
+	var old []idleConn
 	d.idle = slices.DeleteFunc(d.idle, func(c idleConn) bool {
-		old := !now.Before(c.until)
-		if old {
-			c.Close()
+		if now.Before(c.until) {
+			return false
 		}
-		return old
+		old = append(old, c)
+		return true
 	})
+	closeAll(old)
 }
 
 func (d *Encrypted) getIdle(server string) *tls.Conn {
@@ -755,7 +783,7 @@ func (d *Encrypted) getIdle(server string) *tls.Conn {
 		if !old {
 			return c.Conn
 		}
-		c.Close()
+		closeAll([]idleConn{c})
 	}
 	return nil
 }
@@ -764,7 +792,7 @@ func (d *Encrypted) putIdle(c *tls.Conn) {
 	d.idleMu.Lock()
 	defer d.idleMu.Unlock()
 	if len(d.idle) >= maxConns {
-		c.Close()
+		closeAll([]idleConn{{Conn: c}})
 		return
 	}
 	d.idle = append(d.idle, idleConn{c, time.Now().Add(idleTime)})
@@ -774,9 +802,7 @@ func (d *Encrypted) putIdle(c *tls.Conn) {
 func (d *Encrypted) Close() {
 	d.idleMu.Lock()
 	defer d.idleMu.Unlock()
-	for _, c := range d.idle {
-		c.Close()
-	}
+	closeAll(d.idle)
 	d.idle = nil
 	for _, ep := range d.endpoints {
 		if ep.doh != nil {

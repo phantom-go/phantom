@@ -54,12 +54,12 @@ func serverQUICConfig() *quic.Config {
 	}
 }
 
-func clientQUICConfig() *quic.Config {
+func clientQUICConfig(buffer int) *quic.Config {
 	return &quic.Config{
 		KeepAlivePeriod:            15 * time.Second,
 		HandshakeIdleTimeout:       10 * time.Second,
-		MaxStreamReceiveWindow:     16 * 1024 * 1024,
-		MaxConnectionReceiveWindow: 32 * 1024 * 1024,
+		MaxStreamReceiveWindow:     uint64(buffer / 2),
+		MaxConnectionReceiveWindow: uint64(buffer),
 	}
 }
 
@@ -67,6 +67,10 @@ func clientQUICConfig() *quic.Config {
 type QUICListener struct {
 	ln *quic.Listener
 }
+
+// QUICReceiveBuffer is the usual limit of what a QUIC connection of a client may
+// hold that has not been read. It is reached only by growing, and not advertised.
+const QUICReceiveBuffer = 32 << 20
 
 // ListenQUIC starts a server-side QUIC listener. tlsCfg.NextProtos is forced
 // to [h3].
@@ -92,13 +96,38 @@ func (l *QUICListener) Addr() net.Addr { return l.ln.Addr() }
 func (l *QUICListener) Close() error { return l.ln.Close() }
 
 // DialQUIC establishes a client-side QUIC connection with ALPN h3.
-func DialQUIC(addr string, tlsCfg *tls.Config) (*quic.Conn, error) {
+func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config, buffer int) (*quic.Conn, error) {
 	cfg := tlsCfg.Clone()
 	cfg.NextProtos = []string{ALPNH3}
 	cfg.MinVersion = tls.VersionTLS13
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	return quic.DialAddr(ctx, addr, cfg, clientQUICConfig())
+	addr, err := lookupUDP(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	return quic.DialAddr(ctx, addr, cfg, clientQUICConfig(buffer))
+}
+
+// lookupUDP replaces the host name in addr by an address, preferably IPv4, as
+// quic.DialAddr would, which cannot be interrupted while it does.
+func lookupUDP(ctx context.Context, addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", err
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return "", err
+	}
+	best := ips[0]
+	for _, ip := range ips {
+		if ip.Unmap().Is4() {
+			best = ip
+			break
+		}
+	}
+	return net.JoinHostPort(best.Unmap().String(), port), nil
 }
 
 // H3StreamConn adapts a hijacked server-side HTTP/3 stream to net.Conn.
@@ -159,7 +188,12 @@ func (h *H3ClientConn) OpenStream(ctx context.Context) (*H3ClientStream, error) 
 		URL:    &url.URL{Host: h.authority},
 		Header: http.Header{"Proxy-Authorization": {h.auth}},
 	}
-	if err := rs.SendRequestHeader(req); err != nil {
+	stop := context.AfterFunc(ctx, func() { _ = rs.SetWriteDeadline(time.Unix(1, 0)) })
+	err = rs.SendRequestHeader(req)
+	if !stop() {
+		err = ctx.Err()
+	}
+	if err != nil {
 		rs.CancelWrite(0)
 		rs.CancelRead(0)
 		return nil, err

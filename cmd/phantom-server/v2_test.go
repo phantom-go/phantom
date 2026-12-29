@@ -298,7 +298,7 @@ func startH3(t *testing.T) *h3Harness {
 }
 
 func h3Dial(t *testing.T, addr string) *quic.Conn {
-	qc, err := transport.DialQUIC(addr, &tls.Config{InsecureSkipVerify: true})
+	qc, err := transport.DialQUIC(context.Background(), addr, &tls.Config{InsecureSkipVerify: true}, transport.QUICReceiveBuffer)
 	if err != nil {
 		t.Fatal(err)
 	}

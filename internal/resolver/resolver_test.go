@@ -545,6 +545,42 @@ func TestLocalNamesAreNotSent(t *testing.T) {
 	}
 }
 
+// An answer that has arrived is used before one more operator is asked, also if
+// the timer has fired meanwhile. (PH-040)
+func TestAnswerComesBeforeTimer(t *testing.T) {
+	for _, due := range []bool{false, true} {
+		answers, tick := make(chan answer, 1), make(chan time.Time, 1)
+		answers <- answer{ep: 7}
+		tick <- time.Time{}
+		a, _, ok := nextAnswer(context.Background(), answers, tick, due, func() { t.Error("one more operator was asked") })
+		if !ok || a.ep != 7 || len(tick) != 1 {
+			t.Errorf("due %v: %+v, %v", due, a, ok)
+		}
+	}
+	// Without an answer the timer counts, and ctx ends the wait.
+	ctx, cancel := context.WithCancel(context.Background())
+	tick := make(chan time.Time, 1)
+	tick <- time.Time{}
+	asked := 0
+	if _, _, ok := nextAnswer(ctx, nil, tick, false, func() { asked++; cancel() }); ok || asked != 1 {
+		t.Errorf("asked %d times, ok %v", asked, ok)
+	}
+}
+
+// A lookup ends in time even if something holds up its workers. (PH-046)
+func TestLookupEndsInTime(t *testing.T) {
+	d := newTestResolver(t, startServer(t))
+	d.idleMu.Lock()
+	defer d.idleMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	begin := time.Now()
+	_, err := d.query(ctx, "x.test", dnsmessage.TypeA)
+	if took := time.Since(begin); !errors.Is(err, context.DeadlineExceeded) || took > time.Second {
+		t.Errorf("%v after %v", err, took)
+	}
+}
+
 // Expired names do not stay in memory; the others do.
 func TestSweepForgetsExpiredNames(t *testing.T) {
 	d := newTestResolver(t, startServer(t))
@@ -921,6 +957,56 @@ func TestTurnsGoOnAfterRefusals(t *testing.T) {
 	t.Run("no other operator can be reached", func(t *testing.T) {
 		testTurns(t, false, []int{0, 1, 2, 4, 5, 3}, 3)
 	})
+}
+
+// As long as something could not be asked, the rest is asked, one operator's
+// endpoint after another, and each only once.
+func TestTurnsUntilNoneIsLeft(t *testing.T) {
+	ts := startServer(t)
+	d := newTestResolver(t, ts)
+	refuses := []string{"dns.test", "other.test", "third.test"}
+	var eps []*endpoint
+	var asked []int
+	var mu sync.Mutex
+	for i, e := range []struct {
+		name string
+		as   string // refuses, breaks, answers
+	}{{refuses[0], "refuses"}, {refuses[1], "refuses"}, {refuses[2], "breaks"}, {refuses[0], "refuses"}, {refuses[1], "breaks"}, {refuses[0], "answers"}} {
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", ts.tls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			q := make([]byte, 512)
+			n, err := c.Read(q)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			asked = append(asked, i)
+			mu.Unlock()
+			if a := ts.answer(q[2:n]); e.as != "breaks" {
+				if e.as == "refuses" {
+					a[5] |= byte(dnsmessage.RCodeServerFailure)
+				}
+				c.Write(a)
+			}
+		}()
+		eps = append(eps, &endpoint{addr: ln.Addr().String(), name: e.name})
+	}
+	d.use(eps)
+	a, err := d.query(context.Background(), "x.test", dnsmessage.TypeA)
+	mu.Lock()
+	defer mu.Unlock()
+	if err != nil || a.ep != 5 || !slices.Equal(asked, []int{0, 1, 2, 3, 4, 5}) {
+		t.Errorf("asked %v; answered by %d, %v", asked, a.ep, err)
+	}
 }
 
 func testTurns(t *testing.T, thirdAnswers bool, want []int, by int) {

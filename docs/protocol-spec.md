@@ -93,7 +93,9 @@ does, rather than ramping record sizes up (see
 (per-stream flow control). Clients should send the Session Header together
 with the first smux frame, and both sides should coalesce small writes of
 the session (see [Traffic Analysis](#traffic-analysis)). Recommended
-settings: 1 MiB per-stream window, 4 MiB session buffer, keep-alive every
+settings: 1 MiB per-stream window, a session buffer for the windows of many
+streams (Phantom: 64 MiB in the client, 16 MiB in the server; streams that are
+not read fill it, and then all of them stop), keep-alive every
 10 s with a 30 s timeout. The server takes the smux version from the first
 frame (`0x02`; `0x01` is accepted for trojan-go compatibility). Nothing is
 served before the Session Header has been verified: there is no

@@ -180,12 +180,13 @@ func AppendRequest(buf []byte, req *Request) ([]byte, error) {
 // WriteRequest writes a stream request in one Write.
 func WriteRequest(w io.Writer, req *Request) error {
 	sp := scratchPool.Get().(*scratch)
-	defer scratchPool.Put(sp)
 	buf, err := AppendRequest(sp[:0], req)
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(buf)
+	if _, err = w.Write(buf); err == nil {
+		scratchPool.Put(sp)
+	}
 	return err
 }
 
@@ -227,12 +228,13 @@ func AppendHeader(buf []byte, h *Header) ([]byte, error) {
 // distinctive burst of tiny records was also a traffic-analysis signal.
 func WriteHeader(w io.Writer, h *Header) error {
 	sp := scratchPool.Get().(*scratch)
-	defer scratchPool.Put(sp)
 	buf, err := AppendHeader(sp[:0], h)
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(buf)
+	if _, err = w.Write(buf); err == nil {
+		scratchPool.Put(sp)
+	}
 	return err
 }
 
@@ -263,10 +265,12 @@ func ReadUDPPacket(r io.Reader) (*UDPPacket, error) {
 	return &UDPPacket{Address: addr, Payload: payload}, nil
 }
 
-// ReadUDPPacketInto is ReadUDPPacket reading the payload into buf (which
-// must hold MaxUDPPayloadLength bytes) instead of a new allocation. The
-// returned payload aliases buf and is valid until the next call.
+// ReadUDPPacketInto is ReadUDPPacket reading the payload into buf instead of a
+// new allocation; the returned payload aliases buf. What does not fit is lost.
 func ReadUDPPacketInto(r io.Reader, buf []byte) (Address, []byte, error) {
+	if buf == nil {
+		buf = []byte{}
+	}
 	return readUDPPacket(r, buf)
 }
 
@@ -296,11 +300,14 @@ func readUDPPacket(r io.Reader, buf []byte) (Address, []byte, error) {
 
 	var payload []byte
 	if buf != nil {
-		payload = buf[:length]
+		payload = buf[:min(length, len(buf))]
 	} else {
 		payload = make([]byte, length)
 	}
 	if _, err := io.ReadFull(r, payload); err != nil {
+		return Address{}, nil, err
+	}
+	if _, err := io.CopyN(io.Discard, r, int64(length-len(payload))); err != nil {
 		return Address{}, nil, err
 	}
 	return addr, payload, nil
@@ -330,8 +337,6 @@ func WriteUDPPacket(w io.Writer, host string, port uint16, payload []byte) error
 	}
 
 	bp := udpBufPool.Get().(*[]byte)
-	defer udpBufPool.Put(bp)
-
 	buf, err := appendAddress((*bp)[:0], addr)
 	if err != nil {
 		return err
@@ -341,7 +346,9 @@ func WriteUDPPacket(w io.Writer, host string, port uint16, payload []byte) error
 	buf = append(buf, payload...)
 	*bp = buf[:0]
 
-	_, err = w.Write(buf)
+	if _, err = w.Write(buf); err == nil { // see scratchPool
+		udpBufPool.Put(bp)
+	}
 	return err
 }
 

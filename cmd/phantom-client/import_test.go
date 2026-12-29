@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/phantom-go/phantom/client"
 	"github.com/phantom-go/phantom/internal/config"
 )
 
@@ -49,6 +52,36 @@ func TestImportLinkRejected(t *testing.T) {
 		}
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Errorf("%q left a file behind", link)
+		}
+	}
+}
+
+func TestImportTriesLink(t *testing.T) {
+	link := "phantom://s3cret@example.com:443\n"
+	for _, tc := range []struct {
+		name  string
+		err   error
+		saved bool
+	}{
+		{"accepted", nil, true},
+		{"unreachable", &net.OpError{Op: "dial", Err: errors.New("no route to host")}, true},
+		{"refused", client.ErrRefused, false},
+		{"another certificate", client.ErrPinMismatch, false},
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		var out bytes.Buffer
+		err := importLink(strings.NewReader(link), &out, path, func(cfg *config.Config) error {
+			if cfg.Client.Password != "s3cret" || cfg.Client.TLSFingerprint == "" {
+				t.Errorf("tried an incomplete configuration: %+v", cfg.Client)
+			}
+			return tc.err
+		})
+		_, serr := os.Stat(path)
+		if saved := serr == nil; saved != tc.saved || (err == nil) != tc.saved {
+			t.Errorf("%s: saved %v, error %v; want saved %v", tc.name, saved, err, tc.saved)
+		}
+		if strings.Contains(out.String(), "s3cret") {
+			t.Errorf("%s: the password was printed", tc.name)
 		}
 	}
 }

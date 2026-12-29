@@ -93,7 +93,7 @@ func startH2(t *testing.T) (up *io.PipeWriter, down io.Reader, target io.ReadWri
 		rc := http.NewResponseController(w)
 		w.WriteHeader(http.StatusOK)
 		rc.Flush()
-		Pipe(&h2End{r.Body, w, rc, reads}, remote, testIdle)
+		Pipe(context.Background(), &h2End{r.Body, w, rc, reads}, remote, testIdle)
 		remote.Close()
 	}))
 	srv.EnableHTTP2 = true
@@ -145,7 +145,7 @@ func TestPipeWebSocketLongDownload(t *testing.T) {
 			return
 		}
 		nc := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
-		Pipe(nc, remote, testIdle)
+		Pipe(context.Background(), nc, remote, testIdle)
 		nc.Close()
 		remote.Close()
 	}))

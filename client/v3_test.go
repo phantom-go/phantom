@@ -1,15 +1,18 @@
-package main
+package client
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/phantom-go/phantom/internal/config"
 	"github.com/phantom-go/phantom/internal/protocol"
+	"github.com/phantom-go/phantom/internal/testcert"
 )
 
 // The session header (protocol 0.4) goes out exactly once, in front of the
@@ -58,27 +61,39 @@ func TestV3SessionHeader(t *testing.T) {
 	}
 }
 
-// An app that completes the SOCKS handshake and closes without sending
-// anything costs no tunnel stream: the stream opens with the first payload.
-func TestV3NoStreamWithoutFirstPayload(t *testing.T) {
-	dial, dials, _, _ := dialerFactory(0)
-	p := newSessionPool(1, 16, dial)
-	defer p.Close()
-	a, b := net.Pipe()
-	done := make(chan struct{})
-	go func() { handleClientConn(b, p, &config.Config{}); b.Close(); close(done) }()
-	// greeting (no auth), then CONNECT 127.0.0.1:80
-	a.Write([]byte{5, 1, 0})
-	io.ReadFull(a, make([]byte, 2))
-	a.Write([]byte{5, 1, 0, 1, 127, 0, 0, 1, 0, 80})
-	io.ReadFull(a, make([]byte, 10))
-	a.Close()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("handler did not return")
+func TestV2WebSocketALPNKeepsChromeFingerprint(t *testing.T) {
+	cert := testcert.Get(t)
+	seen := make(chan string, 4)
+	ln, _ := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2", "http/1.1"},
+		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+			seen <- fmt.Sprintf("%v|%v", h.SupportedProtos, h.SupportedCurves)
+			return nil, nil
+		},
+	})
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { c.(*tls.Conn).Handshake(); c.Close() }()
+		}
+	}()
+	sum := sha256.Sum256(cert.Certificate[0])
+	c, err := newClient(t, Config{Server: ln.Addr().String(), Password: "pw", SkipVerify: true, PinnedCertSHA256: hex.EncodeToString(sum[:])}).
+		dialUTLS(t.Context(), []string{"http/1.1"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if n := dials.Load(); n != 0 {
-		t.Fatalf("opened %d tunnel sessions for a connection that sent nothing", n)
+	c.Close()
+	got := <-seen
+	if got[:10] != "[http/1.1]" {
+		t.Fatalf("ws ALPN = %s, want [http/1.1]", got)
+	}
+	if !strings.Contains(got, "X25519MLKEM768") {
+		t.Fatalf("ALPN override dropped the Chrome key shares: %s", got)
 	}
 }

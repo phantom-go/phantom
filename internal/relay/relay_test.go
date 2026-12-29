@@ -2,9 +2,11 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 )
@@ -34,7 +36,7 @@ func setup(t *testing.T, idle time.Duration) (client, server net.Conn, done chan
 	y, server := tcpPair(t)
 	done = make(chan [2]int64, 1)
 	go func() {
-		a, b := Pipe(x, y, idle)
+		a, b := Pipe(context.Background(), x, y, idle)
 		x.Close()
 		y.Close()
 		done <- [2]int64{a, b}
@@ -116,7 +118,7 @@ func TestPipeIdleConnectionIsReaped(t *testing.T) {
 }
 
 func BenchmarkPipe(b *testing.B) {
-	benchCopy(b, func(x, y net.Conn) { Pipe(x, y, DefaultIdleTimeout) })
+	benchCopy(b, func(x, y net.Conn) { Pipe(context.Background(), x, y, DefaultIdleTimeout) })
 }
 
 // BenchmarkIoCopyPair is the previous implementation, for comparison.
@@ -148,3 +150,74 @@ func benchCopy(b *testing.B, pipe func(x, y net.Conn)) {
 }
 
 type onlyConn struct{ net.Conn }
+
+// ctx ends a pipe in which both directions are waiting, or busy.
+func TestPipeContext(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		for range 50 {
+			a, app := net.Pipe()
+			b, target := net.Pipe()
+			if busy {
+				go func() {
+					for {
+						if _, err := app.Write([]byte("x")); err != nil {
+							return
+						}
+					}
+				}()
+				go io.Copy(io.Discard, target)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { Pipe(ctx, a, b, DefaultIdleTimeout); close(done) }()
+			time.Sleep(time.Millisecond)
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("busy=%v: still running", busy)
+			}
+			for _, c := range []net.Conn{a, app, b, target} {
+				c.Close()
+			}
+		}
+	}
+}
+
+// keeper fails and keeps what it was given, as an smux stream may after a
+// timeout.
+type keeper struct{ kept []byte }
+
+func (k *keeper) Write(b []byte) (int, error) {
+	if len(k.kept) > 0 || len(b) < smallBufferSize {
+		return len(b), nil
+	}
+	k.kept = b
+	return 0, os.ErrDeadlineExceeded
+}
+func (*keeper) Read([]byte) (int, error) { return 0, io.EOF }
+
+// The buffer of a write that has failed goes to nobody else. (PH-064)
+func TestFailedBufferIsNotReused(t *testing.T) {
+	for _, size := range []int{smallBufferSize, 3 * BufferSize} {
+		for range 20 {
+			k := &keeper{}
+			if size > BufferSize { // fails after the change to the large buffer
+				k.kept = nil
+			}
+			src := bytes.NewReader(bytes.Repeat([]byte("A"), size))
+			pump(k, src, &pipeState{ends: [2]io.ReadWriter{k, k}})
+			if k.kept == nil {
+				t.Fatal("nothing was written")
+			}
+			for range 50 {
+				small, big := smallPool.Get().(*[]byte), GetBuffer()
+				copy(*small, bytes.Repeat([]byte("B"), len(*small)))
+				copy(*big, bytes.Repeat([]byte("B"), len(*big)))
+			}
+			if bytes.ContainsRune(k.kept, 'B') {
+				t.Fatalf("size %d: the buffer was reused", size)
+			}
+		}
+	}
+}

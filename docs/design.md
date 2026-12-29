@@ -21,6 +21,12 @@ application -> SOCKS5 -> phantom-client
 
 ## Packages
 
+- `client`: connects to a server and carries TCP and UDP through it; the only
+  package for other programs. phantom-client adds SOCKS5 and its settings.
+- `tun`: carries the traffic of a virtual network interface through `client`, for
+  apps that cover a whole device. DNS queries are answered on the device with
+  addresses that stand for names, so none leaves it. It is a Go module of its own:
+  its TCP stack (gVisor) is not a dependency of the server or of phantom-client.
 - `protocol`: wire format, for Phantom and Trojan. Knows nothing of the layers
   around it.
 - `auth`: password hashes, reloadable, and the limits on failed logins.
