@@ -15,6 +15,7 @@ import (
 	"errors"
 	"net"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -100,7 +101,7 @@ func serveApp(conn net.Conn, c *client.Client) {
 		log.Debug("udp associate", "err", err)
 		return
 	}
-	serveUDP(conn, pc)
+	serveUDPWithHint(conn, pc, req.Host, req.Port)
 }
 
 // packetConn is what serveUDP needs of a client.PacketConn.
@@ -114,22 +115,29 @@ type packetConn interface {
 // to, or the association on the server, ends. It closes pc.
 //
 // Security: the relay socket accepts datagrams only from the IP that opened
-// the TCP control connection, and locks onto the first sender's port
-// (RFC 1928 §7): no other process can inject datagrams into the association
-// or have its replies sent to it. The socket is bound to the control
-// connection's local IP, so UDP works when the SOCKS listener is on a LAN
-// address.
+// the TCP control connection, and locks onto the first valid sender's port
+// (or the RFC 1928 DST.PORT hint if supplied): no other process can inject
+// datagrams into the association or have its replies sent to it. The socket is
+// bound to the control connection's local IP (and IPv6 zone), so UDP works on
+// both IPv4 and IPv6 as well as LAN addresses.
 func serveUDP(tcpConn net.Conn, pc packetConn) {
-	defer pc.Close()
+	serveUDPWithHint(tcpConn, pc, "", 0)
+}
+
+func serveUDPWithHint(tcpConn net.Conn, pc packetConn, hintHost string, hintPort uint16) {
+	closePC := sync.OnceFunc(func() { _ = pc.Close() })
+	defer closePC()
 	localIP := net.IPv4(127, 0, 0, 1)
+	localZone := ""
 	if la, ok := tcpConn.LocalAddr().(*net.TCPAddr); ok && la.IP != nil && !la.IP.IsUnspecified() {
 		localIP = la.IP
+		localZone = la.Zone
 	}
 	var peerIP net.IP
 	if ra, ok := tcpConn.RemoteAddr().(*net.TCPAddr); ok {
 		peerIP = ra.IP
 	}
-	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: localIP})
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: localIP, Zone: localZone})
 	if err != nil {
 		log.Error("listen local udp", "err", err)
 		return
@@ -140,9 +148,19 @@ func serveUDP(tcpConn net.Conn, pc packetConn) {
 		return
 	}
 
-	done := make(chan struct{}, 3)
 	var app atomic.Pointer[net.UDPAddr]
+	if hintPort != 0 && peerIP != nil {
+		hintIP := net.ParseIP(hintHost)
+		if hintIP == nil || hintIP.IsUnspecified() || hintIP.Equal(peerIP) {
+			app.Store(&net.UDPAddr{IP: peerIP, Port: int(hintPort), Zone: localZone})
+		}
+	}
+
+	done := make(chan struct{}, 3)
+	var wg sync.WaitGroup
+	wg.Add(3)
 	go func() { // app -> server
+		defer wg.Done()
 		defer func() { done <- struct{}{} }()
 		buf := make([]byte, 65535)
 		for {
@@ -153,14 +171,22 @@ func serveUDP(tcpConn net.Conn, pc packetConn) {
 			if peerIP != nil && !addr.IP.Equal(peerIP) {
 				continue // not the owner of this association
 			}
-			if cur := app.Load(); cur == nil {
-				app.Store(addr)
-			} else if cur.Port != addr.Port {
+			if cur := app.Load(); cur != nil && cur.Port != addr.Port {
 				continue
 			}
+			// Validate SOCKS5 UDP header BEFORE locking onto addr.Port so a
+			// stray/spoofed 1-byte packet cannot permanently hijack or DoS the
+			// association.
 			req, err := socks5.ParseUDPHeader(buf[:n])
 			if err != nil {
 				continue
+			}
+			if app.Load() == nil {
+				if !app.CompareAndSwap(nil, addr) {
+					if cur := app.Load(); cur != nil && cur.Port != addr.Port {
+						continue
+					}
+				}
 			}
 			if len(req.Payload) > client.MaxDatagram {
 				log.Debug("dropping oversized udp datagram", "size", len(req.Payload), "max", client.MaxDatagram)
@@ -172,6 +198,7 @@ func serveUDP(tcpConn net.Conn, pc packetConn) {
 		}
 	}()
 	go func() { // server -> app
+		defer wg.Done()
 		defer func() { done <- struct{}{} }()
 		buf := make([]byte, client.MaxDatagram)
 		out := make([]byte, 0, 4+1+255+2+client.MaxDatagram)
@@ -192,6 +219,7 @@ func serveUDP(tcpConn net.Conn, pc packetConn) {
 		}
 	}()
 	go func() { // the association lasts as long as the TCP connection
+		defer wg.Done()
 		defer func() { done <- struct{}{} }()
 		var discard [256]byte
 		for {
@@ -201,4 +229,8 @@ func serveUDP(tcpConn net.Conn, pc packetConn) {
 		}
 	}()
 	<-done
+	_ = udpConn.Close()
+	closePC()
+	_ = tcpConn.SetReadDeadline(time.Now())
+	wg.Wait()
 }

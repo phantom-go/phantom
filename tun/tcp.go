@@ -25,10 +25,13 @@ import (
 )
 
 const (
-	// tcpBuffer is how much a connection holds in each direction between the app
-	// and the tunnel, up to twice that if it helps. There is no delay on the way
+	// uploadBuffer and downloadBuffer are how much a connection holds between the
+	// app and the tunnel, up to twice that if it helps. There is no delay on the way
 	// that would need more; the buffer for the way to the server is the client's.
-	tcpBuffer = 64 << 10
+	// For downloads less is enough, and with many at a time it is what most of the
+	// memory goes into.
+	uploadBuffer   = 64 << 10
+	downloadBuffer = 32 << 10
 	// maxHandshakes is how many connections may be in the making. What comes
 	// beyond is dropped, and the app's system tries again a second later.
 	maxHandshakes = 256
@@ -81,7 +84,8 @@ func (c *appConn) abort() {
 func (t *Tunnel) acceptTCP(r *tcp.ForwarderRequest) {
 	id := r.ID()
 	port := id.LocalPort
-	host, ok := t.target(addrOf(id.LocalAddress))
+	d := t.direct.Load()
+	host, isDirect, ok := t.target(addrOf(id.LocalAddress), d)
 	if port == 53 {
 		ok = true
 	}
@@ -90,17 +94,20 @@ func (t *Tunnel) acceptTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 	defer t.work.Done()
-	if !t.takeSlot() {
-		r.Complete(true)
-		return
-	}
-	defer func() { <-t.slots }()
 	var wq waiter.Queue
 	ep, err := r.CreateEndpoint(&wq)
 	r.Complete(err != nil)
 	if err != nil {
 		return
 	}
+	// Acquire the TCP slot AFTER the 3-way handshake completes so stalled
+	// half-open SYNs cannot exhaust MaxTCP while t.conns is empty.
+	if !t.takeSlot() {
+		ep.Abort()
+		ep.Close()
+		return
+	}
+	defer func() { <-t.slots }()
 	ctx, cancel := context.WithCancel(t.ctx)
 	defer cancel()
 	c := &appConn{TCPConn: gonet.NewTCPConn(&wq, ep), t: t, ep: ep, cancel: cancel}
@@ -118,8 +125,14 @@ func (t *Tunnel) acceptTCP(r *tcp.ForwarderRequest) {
 		c.Close()
 	}()
 	if port == 53 {
-		t.names.serveTCP(c)
-	} else if t.dialer.Relay(ctx, c, hostPort(host, port)) != nil {
+		t.names.serveTCP(c, func(name string) bool { return t.direct.Load().has(name) })
+		return
+	}
+	relay := t.dialer.Relay
+	if isDirect {
+		relay = t.relayDirect
+	}
+	if relay(ctx, c, hostPort(host, port)) != nil {
 		c.abort()
 	}
 }
@@ -135,9 +148,15 @@ func (t *Tunnel) begin() bool {
 	return true
 }
 
-// takeSlot waits for room for one more connection, for which it ends the one that
-// has been silent for longest. It fails after Close.
+// takeSlot waits for room for one more connection, for which it ends at most
+// one silent connection. It fails after Close or a bounded wait so a goroutine
+// cannot spin indefinitely while contested, without cascading evictions when
+// an ending connection takes a moment to release its slot.
 func (t *Tunnel) takeSlot() bool {
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	retry := time.NewTimer(100 * time.Millisecond)
+	defer retry.Stop()
 	for ended := false; ; {
 		select {
 		case t.slots <- struct{}{}:
@@ -147,12 +166,21 @@ func (t *Tunnel) takeSlot() bool {
 		if !ended {
 			ended = t.endOldest()
 		}
+		if !retry.Stop() {
+			select {
+			case <-retry.C:
+			default:
+			}
+		}
+		retry.Reset(100 * time.Millisecond)
 		select {
 		case t.slots <- struct{}{}:
 			return true
 		case <-t.ctx.Done():
 			return false
-		case <-time.After(100 * time.Millisecond): // for one that can be ended
+		case <-deadline.C:
+			return false
+		case <-retry.C:
 		}
 	}
 }
@@ -216,6 +244,7 @@ type watch struct {
 	mu    sync.Mutex
 	timer *time.Timer
 	over  bool
+	wg    sync.WaitGroup
 }
 
 func (w *watch) start(f func() (again bool)) {
@@ -228,6 +257,14 @@ func (w *watch) start(f func() (again bool)) {
 		return
 	}
 	w.timer = time.AfterFunc(pausedAfter, func() {
+		w.mu.Lock()
+		if w.over {
+			w.mu.Unlock()
+			return
+		}
+		w.wg.Add(1)
+		w.mu.Unlock()
+		defer w.wg.Done()
 		w.set.Store(false)
 		if f() {
 			w.start(f)
@@ -235,12 +272,14 @@ func (w *watch) start(f func() (again bool)) {
 	})
 }
 
-// stop keeps f from being called again, and from staying in memory.
+// stop keeps f from being called again, waits for any running callback, and
+// drops the timer.
 func (w *watch) stop() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.over = true
 	if w.timer != nil {
 		w.timer.Stop()
 	}
+	w.mu.Unlock()
+	w.wg.Wait()
 }

@@ -31,6 +31,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -92,7 +93,7 @@ func serveSingMux(conn net.Conn, u *user) {
 			return
 		}
 		defer sess.Close()
-		go closeIdleSmux(sess, singSessionIdle)
+		go closeIdleSmux(sess, singSessionIdle, nil)
 		serveSmuxStreams(sess, u, func(st *smux.Stream, u *user, release func()) {
 			handleSingStream(&trojanMuxStream{st}, u, release, pc.PadStream)
 		})
@@ -132,8 +133,9 @@ func readSingMuxRequest(r io.Reader) (proto byte, padding bool, err error) {
 	}
 }
 
-// closeIdleSmux closes sess once it has had no stream for idle.
-func closeIdleSmux(sess *smux.Session, idle time.Duration) {
+// closeIdleSmux closes sess once it has had no stream for idle, and if silence is
+// given, has heard nothing from its client either.
+func closeIdleSmux(sess *smux.Session, idle time.Duration, silence func() time.Duration) {
 	t := time.NewTicker(idle / 5)
 	defer t.Stop()
 	last := time.Now()
@@ -144,7 +146,7 @@ func closeIdleSmux(sess *smux.Session, idle time.Duration) {
 		case now := <-t.C:
 			if sess.NumStreams() > 0 {
 				last = now
-			} else if now.Sub(last) >= idle {
+			} else if now.Sub(last) >= idle && (silence == nil || silence() >= idle) {
 				sess.Close()
 				return
 			}
@@ -161,8 +163,9 @@ func serveSingH2(conn net.Conn, u *user) {
 	protocols.SetUnencryptedHTTP2(true) // prior knowledge only: no HTTP/1
 	local, remote := conn.LocalAddr(), conn.RemoteAddr()
 	srv := &http.Server{
-		Protocols:   &protocols,
-		IdleTimeout: singSessionIdle,
+		Protocols:      &protocols,
+		IdleTimeout:    singSessionIdle,
+		MaxHeaderBytes: 16 << 10,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          1024,
 			MaxReceiveBufferPerConnection: 4 << 20, // as the smux session buffer
@@ -175,6 +178,10 @@ func serveSingH2(conn net.Conn, u *user) {
 			}
 		},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if u.revoked() {
+				conn.Close()
+				return
+			}
 			st := &h2StreamConn{body: r.Body, w: w, rc: http.NewResponseController(w), local: local, remote: remote}
 			t := time.AfterFunc(h2HeaderDelay, st.sendHeader)
 			defer t.Stop()
@@ -230,20 +237,30 @@ func handleSingStream(st net.Conn, u *user, release func(), shape func(net.Conn)
 		return
 	}
 	addr, err := protocol.ReadAddress(st)
-	done()
 	if err != nil {
 		return
 	}
-	st.SetReadDeadline(time.Time{})
 	flags := binary.BigEndian.Uint16(fb[:])
 
 	if flags&singFlagUDP != 0 {
-		if _, err := st.Write([]byte{singStatusOK}); err != nil {
+		done()
+		st.SetReadDeadline(time.Time{})
+		if u.udpSem != nil && !tryAcquire(u.udpSem) {
+			writeSingError(st, "udp relay limit reached")
 			return
+		}
+		if u.udpSem != nil {
+			defer func() { <-u.udpSem }()
 		}
 		var codec udpCodec = &singUDP{dest: addr}
 		if flags&singFlagAddr != 0 {
 			codec = &singAddrUDP{}
+		} else if _, err := safeResolveUDPContext(context.Background(), addr.String(), allowPrivateTargets); err != nil {
+			writeSingError(st, "connection failed")
+			return
+		}
+		if _, err := st.Write([]byte{singStatusOK}); err != nil {
+			return
 		}
 		log.Debug("udp relay (sing-mux)", "user", u.tag)
 		handleUDPRelay(st, u.stats, codec)
@@ -253,16 +270,24 @@ func handleSingStream(st net.Conn, u *user, release func(), shape func(net.Conn)
 	st = shape(st)
 	switch {
 	case addr.Host == singBrutalDomain:
-		// The client asks for TCP Brutal: answer "not enabled", exactly as
-		// a sing-box server without Brutal does, and the client goes on
-		// without it.
-		io.ReadFull(st, make([]byte, 8))
+		// Keep handshakeTimeout active across the 8-byte read so an idle
+		// peer cannot pin a goroutine and session forever.
+		_, err := io.ReadFull(st, make([]byte, 8))
+		done()
+		if err != nil {
+			return
+		}
+		st.SetReadDeadline(time.Time{})
 		writeSingBrutalRefusal(st)
 		return
 	case clientMuxKind(&protocol.Request{Address: addr}) != "":
+		done()
+		st.SetReadDeadline(time.Time{})
 		writeSingError(st, "nested multiplexing is not supported")
 		return
 	}
+	done()
+	st.SetReadDeadline(time.Time{})
 
 	remote, err := dialTarget(addr.String(), u)
 	if err != nil {
@@ -405,9 +430,12 @@ type singPaddingConn struct {
 	readFrames    int
 	readRemaining int
 	padRemaining  int
+	hdr           [4]byte
+	hdrLen        int
 
 	wmu         sync.Mutex
 	writeFrames int
+	writeErr    error
 }
 
 func (c *singPaddingConn) Read(p []byte) (int, error) {
@@ -421,27 +449,38 @@ func (c *singPaddingConn) Read(p []byte) (int, error) {
 			return n, err
 		}
 		if c.padRemaining > 0 {
-			if _, err := io.CopyN(io.Discard, c.Conn, int64(c.padRemaining)); err != nil {
+			n, err := io.CopyN(io.Discard, c.Conn, int64(c.padRemaining))
+			c.padRemaining -= int(n)
+			if err != nil {
 				return 0, err
 			}
-			c.padRemaining = 0
 		}
 		if c.readFrames >= singPaddedWrites {
 			return c.Conn.Read(p)
 		}
-		var h [4]byte
-		if _, err := io.ReadFull(c.Conn, h[:]); err != nil {
-			return 0, err
+		for c.hdrLen < len(c.hdr) {
+			n, err := c.Conn.Read(c.hdr[c.hdrLen:])
+			c.hdrLen += n
+			if err != nil {
+				if err == io.EOF && c.hdrLen > 0 {
+					err = io.ErrUnexpectedEOF
+				}
+				return 0, err
+			}
 		}
+		c.hdrLen = 0
 		c.readFrames++
-		c.readRemaining = int(binary.BigEndian.Uint16(h[:2]))
-		c.padRemaining = int(binary.BigEndian.Uint16(h[2:]))
+		c.readRemaining = int(binary.BigEndian.Uint16(c.hdr[:2]))
+		c.padRemaining = int(binary.BigEndian.Uint16(c.hdr[2:]))
 	}
 }
 
 func (c *singPaddingConn) Write(p []byte) (int, error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
 	written := 0
 	for len(p) > 0 && c.writeFrames < singPaddedWrites {
 		chunk := p
@@ -454,6 +493,7 @@ func (c *singPaddingConn) Write(p []byte) (int, error) {
 		binary.BigEndian.PutUint16(buf[2:4], uint16(pad))
 		copy(buf[4:], chunk)
 		if _, err := c.Conn.Write(buf); err != nil {
+			c.writeErr = err
 			return written, err
 		}
 		c.writeFrames++
@@ -464,6 +504,9 @@ func (c *singPaddingConn) Write(p []byte) (int, error) {
 		return written, nil
 	}
 	n, err := c.Conn.Write(p)
+	if err != nil {
+		c.writeErr = err
+	}
 	return written + n, err
 }
 

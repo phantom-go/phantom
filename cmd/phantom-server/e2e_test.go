@@ -79,7 +79,7 @@ func startServer(t *testing.T, maxFailures int) *harness {
 	fbLn, _ := echoServer(t, "tcp", "127.0.0.1:0", []byte("FALLBACK"))
 	setFallbacks(fbLn.Addr().String())
 
-	ln, err := transport.ListenTLS("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: tcpNextProtos})
+	ln, err := transport.ListenTLS("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: tcpNextProtos})
 	if err != nil {
 		t.Fatal(err)
 	}

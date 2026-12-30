@@ -44,6 +44,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,12 +91,23 @@ type Config struct {
 	// IdleTimeout closes a connection that has carried nothing for this long,
 	// by default 5 minutes. A negative one keeps a connection open always.
 	IdleTimeout time.Duration
+	// KeepAlive is how long the server may be silent before it is asked for a sign
+	// of life, by default 10 s, so that nothing on the way forgets the connection.
+	// Every time that wakes the radio of a phone. A negative one asks only when it
+	// matters, with something that is sent after a silence. A connection that has
+	// died is noticed then too, and NATs keep one for minutes, but not every proxy
+	// in front of a server with WebSocket does. QUIC has its own, every 15 s.
+	KeepAlive time.Duration
 
 	// ReceiveBuffer is how many bytes that have not been read one connection to
 	// the server may hold, by default 64 MiB, over QUIC 32 MiB. While it is full,
 	// everything on that connection waits. The memory is used only then, so a
 	// smaller one, of at least 2 MiB, is for devices that have little.
 	ReceiveBuffer int
+
+	// Lookup finds the addresses of the server's host, which may be one already,
+	// in the order in which they are to be tried. By default the system does.
+	Lookup func(ctx context.Context, host string) ([]netip.Addr, error)
 
 	// Logger receives problems, at most one message of a kind in 10 s. The
 	// default is none. Targets are logged at debug level only.
@@ -185,6 +197,9 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Connections < 0 || cfg.StreamsPerConnection < 0 || cfg.MaxConnections < cfg.Connections {
 		return nil, errors.New("Connections, StreamsPerConnection and MaxConnections cannot be negative, nor MaxConnections less than Connections")
 	}
+	if cfg.KeepAlive == 0 {
+		cfg.KeepAlive = 10 * time.Second
+	}
 	if cfg.ReceiveBuffer == 0 {
 		cfg.ReceiveBuffer = transport.ClientReceiveBuffer
 		if cfg.Transport == "quic" {
@@ -196,7 +211,8 @@ func New(cfg Config) (*Client, error) {
 	}
 	c := &Client{cfg: cfg, host: host, hash: protocol.HashPassword(cfg.Password), log: cfg.Logger}
 	if cfg.PinnedCertSHA256 != "" {
-		c.pin, err = hex.DecodeString(strings.ReplaceAll(cfg.PinnedCertSHA256, ":", ""))
+		cleanPin := strings.NewReplacer(":", "", " ", "").Replace(cfg.PinnedCertSHA256)
+		c.pin, err = hex.DecodeString(cleanPin)
 		if err != nil || len(c.pin) != 32 {
 			return nil, errors.New("the pinned certificate fingerprint is not a SHA-256 in hex")
 		}
@@ -227,9 +243,7 @@ func (c *Client) Close() error {
 
 // Reset drops the connections to the server and everything that goes through
 // them; the next request connects anew, and so does one that is waiting for a
-// connection. It is meant for when the device has changed networks or was
-// asleep: the old connections are dead then, but it can take a minute until that
-// shows.
+// connection. NetworkChanged does so only where it is necessary.
 func (c *Client) Reset() {
 	c.pool.reset()
 	c.refusedAt.Store(0) // after that, nothing from before can set it
@@ -270,12 +284,14 @@ const refusedPause = 30 * time.Second
 // noteRefused is told the life of the pool in which the refused connection was
 // made: what came before a Reset says nothing about the connections after it.
 func (c *Client) noteRefused(life context.Context) {
+	shouldLog := false
 	c.pool.during(life, func() {
 		c.refusedAt.Store(time.Now().UnixNano())
-		if c.refusedLog.allow(time.Minute) {
-			c.log.Error(ErrRefused.Error())
-		}
+		shouldLog = c.refusedLog.allow(time.Minute)
 	})
+	if shouldLog {
+		c.log.Error(ErrRefused.Error())
+	}
 }
 
 func (c *Client) refusedRecently() bool {
@@ -480,7 +496,15 @@ func (c *Client) Relay(ctx context.Context, local net.Conn, target string) error
 	// so the website's TLS handshake inside does not show its sizes.
 	sc := transport.NewShapeConn(st, true)
 	if n > 0 {
-		if _, err := sc.Write((*bp)[:n]); err != nil {
+		_ = sc.SetWriteDeadline(time.Now().Add(openTimeout))
+		stop := context.AfterFunc(ctx, func() { _ = sc.SetWriteDeadline(time.Unix(1, 0)) })
+		_, err := sc.Write((*bp)[:n])
+		stopped := stop()
+		_ = sc.SetWriteDeadline(time.Time{})
+		if err != nil {
+			if !stopped && ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return err
 		}
 	}

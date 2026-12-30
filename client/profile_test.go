@@ -46,7 +46,7 @@ func TestFingerprintTransports(t *testing.T) {
 					}
 					defer ln.Close()
 					cfg.Server = ln.Addr().String()
-					s, err := newClient(t, cfg).connectQUIC(ctx)
+					s, err := newClient(t, cfg).connectQUIC(ctx, ctx)
 					if err != nil {
 						t.Fatal(err)
 					}

@@ -38,15 +38,17 @@ const (
 // which may then exchange datagrams with anyone (calls and games need that), or
 // what it sends to a name. A name needs a socket of its own, because the answers
 // come from an address that the app does not know, and must seem to come from the
-// one that stands for the name.
+// one that stands for the name. So does each target that is reached directly.
 type flowKey struct {
-	app  netip.AddrPort
-	name netip.Addr // the address that stands for it, zero otherwise
+	app    netip.AddrPort
+	to     netip.AddrPort // zero for a socket that is for anyone, with port 0 for a name
+	direct bool
 }
 
 type flow struct {
 	t    *Tunnel
 	key  flowKey
+	open func(context.Context) (packetConn, error)
 	send chan datagram
 	last atomic.Int64 // UnixNano
 	ctx  context.Context
@@ -72,15 +74,17 @@ func (t *Tunnel) handleUDP(ip header.IPv4) {
 	to := netip.AddrPortFrom(addrOf(ip.DestinationAddress()), u.DestinationPort())
 	payload := u[header.UDPMinimumSize:u.Length()]
 	if to.Port() == 53 {
-		if a := t.names.answer(payload); a != nil {
+		if a := t.names.answer(payload, t.direct.Load().has); a != nil {
 			t.sendUDP(to, app, a)
 		}
 		return
 	}
-	if to.Addr().IsMulticast() || to.Addr() == Prefix.Addr() || to.Addr() == broadcast {
+	if to.Addr().IsMulticast() || to.Addr().IsUnspecified() ||
+		to.Addr() == Prefix.Addr() || to.Addr() == prefixBroadcast || to.Addr() == broadcast {
 		return // meant for a local network
 	}
-	host, ok := t.target(to.Addr())
+	d := t.direct.Load()
+	host, isDirect, ok := t.target(to.Addr(), d)
 	if !ok || to.Port() == 443 {
 		t.refuseUDP(ip)
 		return
@@ -88,11 +92,15 @@ func (t *Tunnel) handleUDP(ip header.IPv4) {
 	if len(payload) > client.MaxDatagram {
 		return
 	}
-	key := flowKey{app: app}
-	if Prefix.Contains(to.Addr()) {
-		key.name = to.Addr()
+	key, open := flowKey{app: app, direct: isDirect}, t.dialer.ListenPacket
+	switch {
+	case isDirect:
+		key.to = to
+		open = func(ctx context.Context) (packetConn, error) { return t.listenDirect(ctx, host, to.Port()) }
+	case Prefix.Contains(to.Addr()):
+		key.to = netip.AddrPortFrom(to.Addr(), 0)
 	}
-	f := t.flow(key)
+	f := t.flow(key, open)
 	if f == nil {
 		return
 	}
@@ -103,10 +111,14 @@ func (t *Tunnel) handleUDP(ip header.IPv4) {
 	}
 }
 
-var broadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+var (
+	broadcast       = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+	prefixBroadcast = netip.AddrFrom4([4]byte{198, 19, 255, 255})
+)
 
-// flow returns the flow for key, starting it if there is none.
-func (t *Tunnel) flow(key flowKey) *flow {
+// flow returns the flow for key, starting it with a socket from open if there is
+// none.
+func (t *Tunnel) flow(key flowKey, open func(context.Context) (packetConn, error)) *flow {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if f := t.flows[key]; f != nil {
@@ -125,7 +137,7 @@ func (t *Tunnel) flow(key flowKey) *flow {
 		}
 		oldest.closeLocked()
 	}
-	f := &flow{t: t, key: key, send: make(chan datagram, udpQueue)}
+	f := &flow{t: t, key: key, open: open, send: make(chan datagram, udpQueue)}
 	f.ctx, f.end = context.WithCancel(t.ctx)
 	t.flows[key] = f
 	t.sockets++
@@ -150,7 +162,7 @@ func (f *flow) closeLocked() {
 // run carries what the app sends, until the flow ends and nothing of it is left.
 func (f *flow) run() {
 	ctx, cancel := context.WithTimeout(f.ctx, udpOpen)
-	p, err := f.t.dialer.ListenPacket(ctx)
+	p, err := f.open(ctx)
 	cancel()
 	if err != nil {
 		return
@@ -188,7 +200,7 @@ func (f *flow) receive(p packetConn) {
 			return
 		}
 		f.last.Store(time.Now().UnixNano())
-		from := f.key.name
+		from := f.key.to.Addr()
 		if !from.IsValid() {
 			if from, err = netip.ParseAddr(host); err != nil || !from.Is4() {
 				continue

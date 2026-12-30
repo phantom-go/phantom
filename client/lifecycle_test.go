@@ -133,11 +133,7 @@ func TestContextInterrupts(t *testing.T) {
 			if at == "open" {
 				a, b := net.Pipe()
 				defer b.Close()
-				sess, err := smux.Client(a, transport.MuxConfig(transport.ClientMuxVersion))
-				if err != nil {
-					t.Fatal(err)
-				}
-				s = &smuxSession{sess: sess, conn: a, frames: a}
+				s = smuxOn(t, a)
 			}
 			addSession(c, s)
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -177,7 +173,7 @@ func TestResetDuringOpen(t *testing.T) {
 	sessions := make(chan session, 2)
 	sessions <- old
 	sessions <- next
-	p := newPool(1, 1, 16, time.Minute, func(context.Context) (session, error) { return <-sessions, nil })
+	p := newPool(1, 1, 16, time.Minute, func(_, _ context.Context) (session, error) { return <-sessions, nil })
 	defer p.Close()
 	got := make(chan stream, 1)
 	go func() {
@@ -201,7 +197,7 @@ func TestResetDuringOpen(t *testing.T) {
 // The same for a stream that is being opened when the pool is closed.
 func TestCloseDuringOpen(t *testing.T) {
 	old := slowOpen{newFakeSession(1), make(chan struct{}), make(chan struct{})}
-	p := newPool(1, 1, 16, time.Minute, func(context.Context) (session, error) { return old, nil })
+	p := newPool(1, 1, 16, time.Minute, func(_, _ context.Context) (session, error) { return old, nil })
 	got := make(chan error, 1)
 	go func() { _, err := p.OpenStream(context.Background()); got <- err }()
 	<-old.opening
@@ -366,17 +362,12 @@ func TestStuckConnection(t *testing.T) {
 func TestWriteKeepsNoMemory(t *testing.T) {
 	near, far := net.Pipe()
 	g := &gatedConn{Conn: near}
-	sess, err := smux.Client(g, transport.MuxConfig(transport.ClientMuxVersion))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sess.Close()
+	s := smuxOn(t, g)
 	peer, err := smux.Server(far, transport.MuxConfig(transport.ClientMuxVersion))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	s := &smuxSession{sess: sess, conn: g, frames: g}
 	s.Reserve(true)
 	st, err := s.OpenStream(context.Background())
 	if err != nil {

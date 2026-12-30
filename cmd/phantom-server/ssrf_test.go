@@ -21,10 +21,19 @@ func TestSSRFGuard(t *testing.T) {
 		"255.255.255.255", "240.0.0.1", "224.0.0.1",
 		"::1", "::", "fe80::1", "fd00:ec2::254", "fc00::1", "ff02::1",
 		"::ffff:127.0.0.1", "::ffff:10.0.0.1",
-		"64:ff9b::7f00:1",     // NAT64 -> 127.0.0.1
-		"64:ff9b::a9fe:a9fe",  // NAT64 -> 169.254.169.254
-		"2002:7f00:1::1",      // 6to4 -> 127.0.0.1
-		"2001:0:4136:e378::1", // Teredo
+		"64:ff9b::7f00:1",          // NAT64 -> 127.0.0.1
+		"64:ff9b::a9fe:a9fe",       // NAT64 -> 169.254.169.254
+		"64:ff9b::a9fe:a9fe%eth0",  // zoned NAT64 must never bypass Prefix.Contains
+		"64:ff9b::7f00:1%1",        // numeric zone index
+		"2002:7f00:1::1",           // 6to4 -> 127.0.0.1
+		"2002:7f00:1::1%eth0",      // zoned 6to4
+		"2001:0:4136:e378::1",      // Teredo
+		"2001:0:4136:e378::1%eth0", // zoned Teredo
+		"fec0::1%eth0",             // zoned site-local
+		"::ffff:0:169.254.169.254", // SIIT
+		"::127.0.0.1",              // deprecated IPv4-compatible
+		"192.0.2.1", "198.51.100.1", "203.0.113.1",
+		"3fff::1", "2001:2::1", "5f00::1",
 	}
 	allowed := []string{"1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111", "64:ff9b::808:808"}
 	for _, s := range blocked {
@@ -45,6 +54,9 @@ func TestSafeDialRejectsLiteralPrivate(t *testing.T) {
 	}
 	if _, err := safeDialTCP("[::1]:1", false, 0); err == nil {
 		t.Fatal("expected refusal")
+	}
+	if _, err := safeDialTCP("[64:ff9b::169.254.169.254%eth0]:80", false, 0); err == nil {
+		t.Fatal("expected zoned NAT64 refusal")
 	}
 }
 

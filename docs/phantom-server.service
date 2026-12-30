@@ -1,7 +1,7 @@
 [Unit]
 Description=Phantom Go Proxy Server
 Wants=network-online.target
-After=network-online.target
+After=network-online.target nginx.service
 
 [Service]
 Type=simple
@@ -10,6 +10,7 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=5s
 LimitNOFILE=1048576
+TasksMax=8192
 
 # --- Sandboxing (unknown keys are ignored by older systemd) ---
 # Unprivileged user; the only capability is binding to :443.
@@ -24,6 +25,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+PrivateIPC=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

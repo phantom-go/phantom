@@ -101,10 +101,10 @@ func TestRateLimiterGroupsIPv6By64(t *testing.T) {
 }
 
 func TestRateLimiterCapEvictionKeepsBans(t *testing.T) {
-	rl := NewRateLimiterWithCap(1, time.Minute, time.Minute, 128)
+	rl := NewRateLimiterWithCap(2, time.Minute, time.Minute, 128)
 	defer rl.Close()
 	banned := &net.TCPAddr{IP: net.ParseIP("9.9.9.9"), Port: 1}
-	rl.RecordFailure(banned) // count 1 >= maxFailures 1? first insert sets count=1
+	rl.RecordFailure(banned)
 	rl.RecordFailure(banned)
 	if !rl.IsBanned(banned) {
 		t.Fatal("setup: expected ban")
@@ -118,8 +118,33 @@ func TestRateLimiterCapEvictionKeepsBans(t *testing.T) {
 	rl.mu.Lock()
 	n := len(rl.failures)
 	rl.mu.Unlock()
-	if n > 129 {
+	if n > 128 {
 		t.Errorf("map exceeded cap: %d", n)
+	}
+}
+
+func TestRateLimiterMaxFailuresOneAndAllBannedCap(t *testing.T) {
+	rl := NewRateLimiterWithCap(1, time.Minute, time.Minute, 64)
+	defer func() {
+		rl.Close()
+		rl.Close() // double close must not panic
+	}()
+	first := &net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1}
+	rl.RecordFailure(first)
+	if !rl.IsBanned(first) {
+		t.Fatal("maxFailures=1 must ban on first failure")
+	}
+	for i := 0; i < 5000; i++ {
+		rl.RecordFailure(&net.TCPAddr{IP: net.IPv4(10, byte(i>>16), byte(i>>8), byte(i)), Port: 1})
+	}
+	rl.mu.Lock()
+	n := len(rl.failures)
+	rl.mu.Unlock()
+	if n > 64 {
+		t.Fatalf("all-banned map exceeded cap: got %d, want <= 64", n)
+	}
+	if !rl.IsBanned(first) {
+		t.Error("active ban was evicted")
 	}
 }
 

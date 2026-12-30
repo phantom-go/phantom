@@ -90,6 +90,9 @@ func (n *names) address(name string, now time.Time) (netip.Addr, bool) {
 		e.Value.(*entry).given = now
 		return e.Value.(*entry).addr, true
 	}
+	// Whatever is in front of an entry has been used after it. So if a system may
+	// still remember the last one, all the others have been in use since, also
+	// those given longer ago, and none is forgotten.
 	for n.recent.Len() >= maxNames {
 		e := n.recent.Back().Value.(*entry)
 		if now.Sub(e.given) <= nameTTL*time.Second {
@@ -138,7 +141,10 @@ func (n *names) name(a netip.Addr) (string, bool) {
 // none: apps then connect to the name itself, as they do for the many names that
 // have no such record. For IPv6 addresses and for HTTPS records, which would lead
 // to HTTP/3, that is what is wanted.
-func (n *names) answer(query []byte) []byte {
+//
+// Names of private networks mean nothing to the server and do not exist here,
+// except those that are direct.
+func (n *names) answer(query []byte, direct func(name string) bool) []byte {
 	var p dnsmessage.Parser
 	h, err := p.Start(query)
 	if err != nil || h.Response || h.OpCode != 0 {
@@ -151,7 +157,8 @@ func (n *names) answer(query []byte) []byte {
 	name := strings.ToLower(strings.TrimSuffix(q.Name.String(), "."))
 	r := dnsmessage.Header{ID: h.ID, Response: true, RecursionDesired: h.RecursionDesired, RecursionAvailable: true}
 	var a netip.Addr
-	switch known := q.Class == dnsmessage.ClassINET && resolver.Public(name) && !strings.HasSuffix(name, ".arpa"); {
+	public := resolver.Public(name) && !strings.HasSuffix(name, ".arpa")
+	switch known := q.Class == dnsmessage.ClassINET && (public || direct(name)); {
 	case !known:
 		r.RCode = dnsmessage.RCodeNameError
 	case q.Type == dnsmessage.TypeA:
@@ -179,18 +186,28 @@ func (n *names) answer(query []byte) []byte {
 	return msg
 }
 
+const (
+	tcpDNSIdle     = 15 * time.Second
+	maxTCPDNSQuery = 4096
+)
+
 // serveTCP answers the queries that come over a connection.
-func (n *names) serveTCP(c net.Conn) {
+func (n *names) serveTCP(c net.Conn, direct func(name string) bool) {
 	var size [2]byte
 	for {
+		_ = c.SetDeadline(time.Now().Add(tcpDNSIdle))
 		if _, err := io.ReadFull(c, size[:]); err != nil {
 			return
 		}
-		q := make([]byte, binary.BigEndian.Uint16(size[:]))
+		qlen := int(binary.BigEndian.Uint16(size[:]))
+		if qlen == 0 || qlen > maxTCPDNSQuery {
+			return
+		}
+		q := make([]byte, qlen)
 		if _, err := io.ReadFull(c, q); err != nil {
 			return
 		}
-		a := n.answer(q)
+		a := n.answer(q, direct)
 		if a == nil {
 			return
 		}

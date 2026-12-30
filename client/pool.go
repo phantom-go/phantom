@@ -12,7 +12,10 @@ package client
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
+	"slices"
 	"sync"
 	"time"
 )
@@ -33,7 +36,8 @@ type session interface {
 	// it always succeeds. The pool calls it with its lock held.
 	Reserve(force bool) bool
 	// OpenStream opens a reserved stream; ctx interrupts it. The reservation
-	// ends when that fails or when the stream is closed.
+	// ends when that fails or when the stream is closed. It fails with
+	// errSilent if the session may have died without anyone noticing.
 	OpenStream(ctx context.Context) (stream, error)
 	// Healthy reports whether the session is still usable.
 	Healthy() bool
@@ -41,6 +45,8 @@ type session interface {
 	NumStreams() int
 	// Full reports whether the session cannot carry another stream now.
 	Full() bool
+	// Remote returns the server's address.
+	Remote() net.Addr
 	// Close ends the session, whatever goes through it.
 	Close() error
 }
@@ -53,6 +59,9 @@ const (
 	checkInterval = 15 * time.Second
 	// maxOpenFailures is how many sessions may fail one request.
 	maxOpenFailures = 4
+	// moveTime is how long the streams of a connection from another network may
+	// go on beside its successor.
+	moveTime = 30 * time.Second
 )
 
 // pool keeps up to maxSize sessions and hands out streams on them.
@@ -66,7 +75,9 @@ const (
 // every session is full: the alternative is that requests fail. These extra ones
 // get new streams only while the others are full, so they soon fall idle.
 type pool struct {
-	dial            func(life context.Context) (session, error)
+	// dial makes a session. ctx ends that; what happens to the session afterwards
+	// matters as long as life lasts.
+	dial            func(ctx, life context.Context) (session, error)
 	size, maxSize   int
 	growthThreshold int
 	// idleTimeout closes sessions that have carried no streams for this long.
@@ -90,6 +101,7 @@ type pool struct {
 	// use: handing out a stream clears it, so streams that come and go between
 	// two checks count as use.
 	idleSince map[session]time.Time
+	routes    map[session]route // from where each was made
 	connects  uint64
 	lastErr   error // of the last dial
 }
@@ -99,12 +111,14 @@ type pool struct {
 // dialled again in turn, a request to an unreachable server failed only after
 // four timeouts.)
 type dialAttempt struct {
-	done chan struct{} // closed when the dial is over; then the rest is valid
-	sess session
-	err  error
+	done   chan struct{} // closed when the dial is over; then sess and err are valid
+	sess   session
+	err    error
+	cancel context.CancelFunc
+	from   route // where the device was when it began
 }
 
-func newPool(size, maxSize, growthThreshold int, idleTimeout time.Duration, dial func(context.Context) (session, error)) *pool {
+func newPool(size, maxSize, growthThreshold int, idleTimeout time.Duration, dial func(ctx, life context.Context) (session, error)) *pool {
 	p := &pool{
 		dial:            dial,
 		size:            size,
@@ -112,6 +126,7 @@ func newPool(size, maxSize, growthThreshold int, idleTimeout time.Duration, dial
 		growthThreshold: growthThreshold,
 		idleTimeout:     idleTimeout,
 		idleSince:       make(map[session]time.Time),
+		routes:          make(map[session]route),
 	}
 	p.life, p.endLife = context.WithCancel(context.Background())
 	p.mu.Lock()
@@ -153,6 +168,7 @@ func (p *pool) OpenStream(ctx context.Context) (stream, error) {
 			p.mu.Lock()
 			switch {
 			case life.Err() != nil: // a belongs to the past
+			case a.err == errMoved:
 			case a.err != nil:
 				// The sessions that were full may have room by now, or make
 				// some while the stream waits: only without any is the failed
@@ -163,6 +179,10 @@ func (p *pool) OpenStream(ctx context.Context) (stream, error) {
 					return nil, a.err
 				}
 				s = p.pickLocked()
+			case a.sess.Healthy() && !slices.Contains(p.sessions, a.sess):
+				// Out of use already, because the device has moved. One that has
+				// ended is used all the same, and so counts as a failure: nothing
+				// else limits how often a server that hangs up is dialled.
 			case a.sess.Reserve(false):
 				s = a.sess
 				delete(p.idleSince, s)
@@ -180,6 +200,10 @@ func (p *pool) OpenStream(ctx context.Context) (stream, error) {
 			}
 		case err == nil:
 			return st, nil
+		case err == errSilent:
+			p.replace(s)
+		case errors.Is(err, ErrRefused):
+			return nil, err
 		default:
 			if failures++; failures == maxOpenFailures || ctx.Err() != nil {
 				return nil, err
@@ -204,16 +228,24 @@ func (p *pool) dialLocked() *dialAttempt {
 	if p.attempt != nil {
 		return p.attempt
 	}
-	a, life := &dialAttempt{done: make(chan struct{})}, p.life
+	life := p.life
+	ctx, cancel := context.WithCancel(life)
+	a := &dialAttempt{done: make(chan struct{}), cancel: cancel, from: currentRoute()}
 	p.attempt = a
 	p.work.Go(func() {
-		sess, err := p.dial(life)
+		defer cancel()
+		sess, err := p.dial(ctx, life)
 		p.during(life, func() {
+			if p.attempt != a {
+				a.err = errMoved
+				return
+			}
 			p.attempt = nil
 			p.lastErr = err
 			if a.err = err; err == nil {
 				a.sess, sess = sess, nil
 				p.sessions = append(p.sessions, a.sess)
+				p.routes[a.sess] = a.from
 				p.connects++
 				p.scheduleLocked()
 			}
@@ -224,6 +256,76 @@ func (p *pool) dialLocked() *dialAttempt {
 		}
 	})
 	return a
+}
+
+// errMoved is the end of a dial that the device has left behind in another
+// network. Whoever waits for it starts again.
+var errMoved = errors.New("the network has changed")
+
+// moved gives up what was begun in another network than the one that now leads to
+// the internet. It asks for that with the lock held: an answer from before a reset
+// or a dial would be held against connections that are newer than it is.
+func (p *pool) moved() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := currentRoute()
+	if now == (route{}) {
+		return // none at the moment, so there is nothing better
+	}
+	if a := p.attempt; a != nil && a.from != now {
+		p.attempt = nil
+		a.cancel()
+	}
+	for _, s := range slices.Clone(p.sessions) {
+		remote := addrOf(s.Remote())
+		from := p.routes[s].of(remote)
+		if !from.IsValid() || from == now.of(remote) {
+			continue
+		}
+		if ours(from) {
+			p.replaceLocked(s, moveTime)
+		} else {
+			p.replaceLocked(s, 0)
+		}
+	}
+}
+
+// replace takes s, which may be dead, out of use. Its streams stay until they
+// end, or until it is certain that s is no longer healthy.
+func (p *pool) replace(s session) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.replaceLocked(s, -1)
+}
+
+// replaceLocked has s get no new streams, and closes it when it has none any
+// more, at the latest after limit if that is not negative. Caller holds p.mu.
+func (p *pool) replaceLocked(s session, limit time.Duration) {
+	i := slices.Index(p.sessions, s)
+	if i < 0 {
+		return // another request has done it, or the pool has been reset
+	}
+	p.sessions = slices.Delete(p.sessions, i, i+1)
+	p.forgetLocked(s)
+	life, end := p.life, time.Now().Add(limit)
+	p.work.Go(func() {
+		for s.NumStreams() > 0 && s.Healthy() && (limit < 0 || time.Now().Before(end)) {
+			select {
+			case <-time.After(time.Second):
+			case <-life.Done():
+				s.Close()
+				return
+			}
+		}
+		s.Close()
+	})
+}
+
+// forgetLocked removes what is noted about s, which is no longer in the pool.
+// Caller holds p.mu.
+func (p *pool) forgetLocked(s session) {
+	delete(p.idleSince, s)
+	delete(p.routes, s)
 }
 
 // closeLater closes s without holding up the caller: saying goodbye to a server
@@ -238,7 +340,7 @@ func (p *pool) pruneLocked() {
 			live = append(live, s)
 			continue
 		}
-		delete(p.idleSince, s)
+		p.forgetLocked(s)
 		if s.NumStreams() == 0 {
 			p.closeLater(s)
 			continue
@@ -274,6 +376,18 @@ func (p *pool) pickLocked() session {
 		}
 	}
 	p.rr = (p.rr + 1) % n
+	if !found {
+		// Distribute forced reservations across all live sessions instead of
+		// piling everything onto sessions[0] when p.size == 1.
+		best := 0
+		bestLoad := p.sessions[0].NumStreams()
+		for i := 1; i < len(p.sessions); i++ {
+			if load := p.sessions[i].NumStreams(); load < bestLoad {
+				best, bestLoad = i, load
+			}
+		}
+		at = best
+	}
 	s := p.sessions[at]
 	if !found {
 		s.Reserve(true)
@@ -342,7 +456,7 @@ func (p *pool) closeIdleLocked(now time.Time) {
 		case !seen:
 			p.idleSince[s] = now
 		case now.Sub(since) >= p.idleTimeout:
-			delete(p.idleSince, s)
+			p.forgetLocked(s)
 			p.closeLater(s)
 			continue
 		}
@@ -388,4 +502,5 @@ func (p *pool) endLocked() {
 	}
 	p.sessions, p.attempt = nil, nil
 	clear(p.idleSince)
+	clear(p.routes)
 }

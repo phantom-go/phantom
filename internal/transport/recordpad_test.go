@@ -94,7 +94,7 @@ func newPadPair(t *testing.T, ln net.Listener, cfg *tls.Config) *padPair {
 }
 
 func padListenerForTest(t *testing.T) net.Listener {
-	ln, err := ListenTLS("tcp", "127.0.0.1:0", &tls.Config{
+	ln, err := ListenTLS("127.0.0.1:0", &tls.Config{
 		Certificates:                []tls.Certificate{testcert.Get(t)},
 		DynamicRecordSizingDisabled: true,
 	})
@@ -506,7 +506,7 @@ func loggedSecret(log, label string) []byte {
 // The caller may go on using its config: the listener works with a copy.
 func TestListenTLSCopiesTheConfig(t *testing.T) {
 	cfg := &tls.Config{Certificates: []tls.Certificate{testcert.Get(t)}}
-	ln, err := ListenTLS("tcp", "127.0.0.1:0", cfg)
+	ln, err := ListenTLS("127.0.0.1:0", cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +524,7 @@ func TestListenTLSRefusesItsOwnHooks(t *testing.T) {
 		{KeyLogWriter: io.Discard},
 		{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return nil, nil }},
 	} {
-		if ln, err := ListenTLS("tcp", "127.0.0.1:0", cfg); err == nil {
+		if ln, err := ListenTLS("127.0.0.1:0", cfg); err == nil {
 			ln.Close()
 			t.Error("accepted")
 		}

@@ -73,6 +73,9 @@ func Handshake(conn net.Conn) (*Request, error) {
 	if reqHeader[0] != version5 {
 		return nil, fmt.Errorf("unsupported request version: %d", reqHeader[0])
 	}
+	if reqHeader[2] != 0x00 {
+		return nil, fmt.Errorf("invalid reserved byte: %d", reqHeader[2])
+	}
 
 	cmd := reqHeader[1]
 	if cmd != cmdConnect && cmd != cmdUDPAssociate {
@@ -102,6 +105,9 @@ func Handshake(conn net.Conn) (*Request, error) {
 		if _, err := io.ReadFull(conn, length[:]); err != nil {
 			return nil, err
 		}
+		if length[0] == 0 {
+			return nil, fmt.Errorf("empty domain name")
+		}
 		domain := make([]byte, int(length[0]))
 		if _, err := io.ReadFull(conn, domain); err != nil {
 			return nil, err
@@ -119,6 +125,9 @@ func Handshake(conn net.Conn) (*Request, error) {
 	port := binary.BigEndian.Uint16(portBuf[:])
 
 	isUDP := cmd == cmdUDPAssociate
+	if !isUDP && port == 0 {
+		return nil, fmt.Errorf("invalid port 0 for connect")
+	}
 
 	// Only send immediate generic reply for TCP Connect.
 	// For UDP Associate, the reply must be delayed until the UDP listener port is ready.
@@ -140,12 +149,18 @@ func Handshake(conn net.Conn) (*Request, error) {
 }
 
 func SendReply(conn net.Conn, rep byte, host string, port uint16) error {
-	buf := []byte{version5, rep, 0x00, atypIPv4}
-	ip := net.ParseIP(host).To4()
-	if ip == nil {
-		ip = []byte{0, 0, 0, 0}
+	buf := make([]byte, 0, 22)
+	buf = append(buf, version5, rep, 0x00)
+	ip := net.ParseIP(host)
+	if ip4 := ip.To4(); ip4 != nil {
+		buf = append(buf, atypIPv4)
+		buf = append(buf, ip4...)
+	} else if ip16 := ip.To16(); ip16 != nil {
+		buf = append(buf, atypIPv6)
+		buf = append(buf, ip16...)
+	} else {
+		buf = append(buf, atypIPv4, 0, 0, 0, 0)
 	}
-	buf = append(buf, ip...)
 	buf = append(buf, byte(port>>8), byte(port))
 	_, err := conn.Write(buf)
 	return err
@@ -154,6 +169,9 @@ func SendReply(conn net.Conn, rep byte, host string, port uint16) error {
 func ParseUDPHeader(data []byte) (*UDPPacket, error) {
 	if len(data) < 4 {
 		return nil, fmt.Errorf("udp header too short")
+	}
+	if data[0] != 0 || data[1] != 0 {
+		return nil, fmt.Errorf("invalid socks5 udp reserved bytes")
 	}
 
 	// FRAG != 0 means a fragment of a larger datagram. Fragmentation is
@@ -186,6 +204,9 @@ func ParseUDPHeader(data []byte) (*UDPPacket, error) {
 		}
 		dlen := int(data[offset])
 		offset++
+		if dlen == 0 {
+			return nil, fmt.Errorf("empty domain name")
+		}
 		if len(data) < offset+dlen+2 {
 			return nil, fmt.Errorf("too short for domain")
 		}

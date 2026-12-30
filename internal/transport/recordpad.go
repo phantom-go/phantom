@@ -73,13 +73,14 @@ const (
 	maxEarlyRecords = 16
 )
 
-// ListenTLS is tls.Listen with record padding available (PadRecords). It needs
-// the GetConfigForClient and KeyLogWriter fields of cfg for itself.
-func ListenTLS(network, addr string, cfg *tls.Config) (net.Listener, error) {
+// ListenTLS is tls.Listen on ListenTCP with record padding available
+// (PadRecords). It needs the GetConfigForClient and KeyLogWriter fields of cfg for
+// itself.
+func ListenTLS(addr string, cfg *tls.Config) (net.Listener, error) {
 	if cfg == nil || cfg.GetConfigForClient != nil || cfg.KeyLogWriter != nil {
 		return nil, errors.New("transport: ListenTLS needs a config without GetConfigForClient and KeyLogWriter")
 	}
-	ln, err := net.Listen(network, addr)
+	ln, err := ListenTCP(addr)
 	if err != nil {
 		return nil, err
 	}
@@ -197,6 +198,29 @@ func PadRecords(conn net.Conn) bool {
 	return true
 }
 
+// ClearSecret drops any retained TLS 1.3 application secret on conn without
+// enabling record padding (for connections that will not use PadRecords).
+func ClearSecret(conn net.Conn) {
+	if rc, ok := conn.(*RewindConn); ok {
+		conn = rc.Conn
+	}
+	tc, ok := conn.(*tls.Conn)
+	if !ok {
+		return
+	}
+	if pc, ok := tc.NetConn().(*recordPadConn); ok {
+		clear(pc.takeSecret())
+	}
+}
+
+func (c *recordPadConn) Close() error {
+	clear(c.takeSecret())
+	if p := c.padder.Swap(nil); p != nil {
+		clear(p.iv)
+	}
+	return c.Conn.Close()
+}
+
 // Write receives whole records: crypto/tls writes one at a time, and never
 // concurrently.
 func (c *recordPadConn) Write(b []byte) (int, error) {
@@ -209,6 +233,7 @@ func (c *recordPadConn) Write(b []byte) (int, error) {
 	}
 	out := p.pad(b)
 	if p.budget <= 0 {
+		clear(p.iv)
 		c.padder.Store(nil)
 	}
 	if _, err := c.Conn.Write(out); err != nil {

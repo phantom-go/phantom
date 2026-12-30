@@ -324,3 +324,99 @@ func TestWatchStops(t *testing.T) {
 		t.Error("it starts again")
 	}
 }
+
+// When MaxTCP is full and an evicted connection takes a while to finish
+// closing, a single new connection must evict only one existing connection,
+// not cascade evictions on every retry tick.
+func TestTakeSlotEvictsOnlyOneSlowConn(t *testing.T) {
+	var cancelled atomic.Int64
+	p := newPhone(t, Config{MaxTCP: 5}, &server{relayUntil: func(ctx context.Context) error {
+		<-ctx.Done()
+		cancelled.Add(1)
+		time.Sleep(450 * time.Millisecond)
+		return ctx.Err()
+	}})
+	to := netip.MustParseAddrPort("8.8.8.8:80")
+	for range 5 {
+		p.mustDial(to)
+	}
+	time.Sleep(50 * time.Millisecond)
+	p.mustDial(to)
+	time.Sleep(600 * time.Millisecond)
+	if got := cancelled.Load(); got != 1 {
+		t.Fatalf("evicted %d connections for 1 new connection, want 1", got)
+	}
+}
+
+// Nor does Close wait for paused connections that are being ended just then: the
+// packets that say so find no room. (PH-069)
+func TestCloseWhilePausedEnd(t *testing.T) {
+	near, far := newWire()
+	d := &stuckDevice{wire: near, closed: make(chan struct{})}
+	tunnel, err := newTunnel(d, Config{MaxPaused: 1}, &server{relay: func(c net.Conn, _ string) error {
+		_, err := c.Write(make([]byte, 4<<20))
+		return err
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := phoneOn(t, far, tunnel)
+	for range 4 {
+		p.mustDial(netip.MustParseAddrPort("8.8.8.8:80")) // reads nothing
+	}
+	for paused := 0; paused < 4; time.Sleep(time.Millisecond) {
+		paused = 0
+		tunnel.mu.Lock()
+		for c := range tunnel.conns {
+			if c.since.Load() != 0 {
+				paused++
+			}
+		}
+		tunnel.mu.Unlock()
+	}
+	d.stuck.Store(true)
+	for full := false; !full; {
+		select {
+		case tunnel.link.queue <- packet():
+		case <-time.After(100 * time.Millisecond):
+			full = true
+		}
+	}
+	tunnel.mu.Lock() // as if they had been paused for long, and the watch looks now
+	for c := range tunnel.conns {
+		c.since.Add(-int64(pausedAfter))
+	}
+	tunnel.mu.Unlock()
+	tunnel.watch.mu.Lock()
+	tunnel.watch.timer.Reset(0)
+	tunnel.watch.mu.Unlock()
+	for ending := false; !ending; time.Sleep(time.Millisecond) {
+		tunnel.mu.Lock()
+		for c := range tunnel.conns {
+			ending = ending || c.ended
+		}
+		tunnel.mu.Unlock()
+	}
+	time.Sleep(20 * time.Millisecond)
+	within(t, 2*time.Second, "Close", func() { tunnel.Close() })
+}
+
+// A name whose address is in use is not forgotten, however many new ones come.
+// (PH-070)
+func TestNameInUseStays(t *testing.T) {
+	n := newNames()
+	now := time.Now()
+	a, _ := n.address("chat.example.com", now)
+	for second := range 3 * nameTTL {
+		if name, ok := n.name(a); !ok || name != "chat.example.com" {
+			t.Fatalf("after %d s it is %q", second, name)
+		}
+		for i := range maxNames/nameTTL + 5 {
+			n.address(fmt.Sprintf("n%d.s%d.example.com", i, second), now)
+		}
+		now = now.Add(time.Second)
+	}
+	if k := n.recent.Len(); k > mostNames || len(n.byName) != k || len(n.byAddr) != k {
+		t.Errorf("%d names, %d and %d entries", k, len(n.byName), len(n.byAddr))
+	}
+}

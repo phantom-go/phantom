@@ -21,20 +21,39 @@ func (w *wsConnWrapper) RemoteAddr() net.Addr {
 	return w.remoteAddr
 }
 
+// IsWSConn reports whether c is a server-side WebSocket connection (including
+// when wrapped inside a RewindConn).
+func IsWSConn(c net.Conn) bool {
+	if rc, ok := c.(*RewindConn); ok {
+		c = rc.Conn
+	}
+	_, ok := c.(*wsConnWrapper)
+	return ok
+}
+
+func wsURLHost(serverAddr string) string {
+	host, port, err := net.SplitHostPort(serverAddr)
+	if err != nil {
+		host, port = serverAddr, ""
+	}
+	if port != "" && port != "443" {
+		return net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
 // DialWS establishes a WebSocket connection over a pre-established net.Conn (e.g., uTLS connection)
 // and wraps it into a net.Conn compatible object.
 func DialWS(ctx context.Context, rawConn net.Conn, serverAddr, wsPath string) (net.Conn, error) {
-	host, _, err := net.SplitHostPort(serverAddr)
-	if err != nil {
-		host = serverAddr
-	}
-
 	// Crucial Fix: Use "ws" instead of "wss" because the underlying rawConn
 	// is already an established uTLS encrypted channel. Setting it to "wss"
 	// would trigger an erroneous double-TLS handshake.
 	u := url.URL{
 		Scheme: "ws",
-		Host:   host,
+		Host:   wsURLHost(serverAddr),
 		Path:   wsPath,
 	}
 
@@ -93,21 +112,18 @@ func AcceptWS(w http.ResponseWriter, r *http.Request, trustProxyHeaders bool) (n
 //
 // Security notes:
 //   - Only when trustProxyHeaders is set are proxy headers consulted.
-//   - X-Real-IP is preferred: Nginx/Caddy set it to the socket peer and it
-//     cannot carry client-supplied history.
-//   - For X-Forwarded-For the RIGHT-most entry is used. Proxies APPEND the
-//     peer they saw (nginx $proxy_add_x_forwarded_for), so the left-most
-//     entry is whatever the client sent — trusting it (as the previous code
-//     did) let any client choose its own rate-limit identity and frame
-//     innocent IPs for bans even behind a correctly configured proxy.
-//   - Header values are parsed with netip (pure parsing). The old code used
-//     net.ResolveTCPAddr, which performs a DNS lookup for a hostname — a
-//     client-controlled header could make the server issue arbitrary DNS
-//     queries and block the handler on resolution.
+//   - X-Real-IP (last header value) is preferred when present (Nginx sets it
+//     to $remote_addr), falling back to the RIGHT-most X-Forwarded-For entry.
+//     Operators enabling trust_proxy_headers behind a reverse proxy must
+//     configure that proxy to overwrite/strip client-supplied X-Real-IP if
+//     it only populates X-Forwarded-For.
+//   - Header values are parsed with netip (pure parsing, never DNS).
 func ClientAddr(r *http.Request, trustProxyHeaders bool) net.Addr {
 	if trustProxyHeaders {
-		if ap, ok := parseHeaderIP(r.Header.Get("X-Real-IP")); ok {
-			return net.TCPAddrFromAddrPort(ap)
+		if xri := r.Header.Values("X-Real-IP"); len(xri) > 0 {
+			if ap, ok := parseHeaderIP(xri[len(xri)-1]); ok {
+				return net.TCPAddrFromAddrPort(ap)
+			}
 		}
 		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
 			last := xff[len(xff)-1]

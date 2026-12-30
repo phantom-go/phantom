@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -395,4 +396,34 @@ func TestClientSurvivesResets(t *testing.T) {
 		}
 		t.Logf("%d succeeded, %d were cut off", ok.Load(), failed.Load())
 	})
+}
+
+// The first of the server's addresses does not answer. The next one gets its
+// share of the time, instead of a turn after a whole timeout. (PH-071)
+func TestQUICSecondAddress(t *testing.T) {
+	server := netip.MustParseAddrPort(startH3(t).addr)
+	silent, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: int(server.Port())})
+	if err != nil {
+		t.Skip(err) // no other address here
+	}
+	defer silent.Close()
+	pin := sha256.Sum256(testcert.Get(t).Certificate[0])
+	c, err := client.New(client.Config{Server: fmt.Sprintf("server.example:%d", server.Port()), Password: testPassword,
+		Transport: "quic", SkipVerify: true, PinnedCertSHA256: hex.EncodeToString(pin[:]),
+		Lookup: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.2"), server.Addr()}, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := c.Ping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 8*time.Second {
+		t.Errorf("connected after %v", d)
+	}
 }

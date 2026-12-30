@@ -33,11 +33,6 @@ jobs:
       - name: go vet
         run: go vet ./...
 
-      - name: Generate test certificate
-        run: |
-          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-            -keyout server.key -out server.crt -days 2 -nodes -subj "/CN=phantom"
-
       - name: go test -race
         run: go test -race -count=1 ./...
 
@@ -65,6 +60,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -75,7 +72,14 @@ jobs:
           check-latest: true
 
       - name: Get Version
-        run: echo "VERSION=${GITHUB_REF#refs/tags/}" >> "$GITHUB_ENV"
+        run: |
+          VER="${GITHUB_REF#refs/tags/}"
+          if ! [[ "$VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $VER" >&2
+            exit 1
+          fi
+          echo "VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - name: Build Matrix
         env:
@@ -113,10 +117,11 @@ jobs:
 
             ARCHIVE_NAME="phantom-${VERSION}-${GOOS}-${GOARCH}"
             cd dist
+            touch -d "@${SOURCE_DATE_EPOCH}" "${BINARY_SERVER}" "${BINARY_CLIENT}"
             if [ "$GOOS" = "windows" ]; then
-              zip "../${ARCHIVE_NAME}.zip" "${BINARY_SERVER}" "${BINARY_CLIENT}"
+              zip -X "../${ARCHIVE_NAME}.zip" "${BINARY_SERVER}" "${BINARY_CLIENT}"
             else
-              tar -czf "../${ARCHIVE_NAME}.tar.gz" "${BINARY_SERVER}" "${BINARY_CLIENT}"
+              tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - "${BINARY_SERVER}" "${BINARY_CLIENT}" | gzip -n > "../${ARCHIVE_NAME}.tar.gz"
             fi
             cd ..
 
@@ -136,6 +141,7 @@ jobs:
           subject-path: |
             phantom-*.tar.gz
             phantom-*.zip
+            SHA256SUMS
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
@@ -145,6 +151,6 @@ jobs:
             phantom-*.zip
             SHA256SUMS
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(env.VERSION, '-') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

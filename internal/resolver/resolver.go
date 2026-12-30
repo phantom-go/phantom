@@ -80,10 +80,13 @@ const (
 	maxConns = 32
 	// maxConnsHTTP limits those of DNS over HTTPS, which carry any number.
 	maxConnsHTTP = 2
-	idleTime     = 30 * time.Second // an unused connection is kept this long
-	connectTO    = 2 * time.Second  // TCP + TLS handshake with a server
-	exchangeTO   = 5 * time.Second  // connecting (if needed) and one query
-	lookupTO     = 10 * time.Second
+	// maxFlights caps concurrent unique uncached DNS resolutions so a burst
+	// of random hostnames cannot amplify goroutines without bound.
+	maxFlights = 128
+	idleTime   = 30 * time.Second // an unused connection is kept this long
+	connectTO  = 2 * time.Second  // TCP + TLS handshake with a server
+	exchangeTO = 5 * time.Second  // connecting (if needed) and one query
+	lookupTO   = 10 * time.Second
 	// hedgeDelay is how long an endpoint is waited for before the next one
 	// is asked as well.
 	hedgeDelay = 1500 * time.Millisecond
@@ -133,12 +136,15 @@ type Encrypted struct {
 	idleMu sync.Mutex
 	idle   []idleConn
 
-	cacheMu  sync.Mutex
-	cache    map[string]cacheEntry
-	sweeping bool // sweep is due to run
+	cacheMu    sync.Mutex
+	cache      map[string]cacheEntry
+	sweeping   bool // sweep is due to run
+	sweepTimer *time.Timer
+	closed     bool
 
-	flightMu sync.Mutex
-	flights  map[string]*flight
+	flightMu   sync.Mutex
+	flights    map[string]*flight
+	resolveSem chan struct{}
 
 	lastWarn atomic.Int64
 }
@@ -178,10 +184,11 @@ func New(servers []string, log *slog.Logger) (*Encrypted, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 	d := &Encrypted{
-		tlsCfg:  &tls.Config{MinVersion: tls.VersionTLS12},
-		log:     log,
-		cache:   make(map[string]cacheEntry),
-		flights: make(map[string]*flight),
+		tlsCfg:     &tls.Config{MinVersion: tls.VersionTLS12},
+		log:        log,
+		cache:      make(map[string]cacheEntry),
+		flights:    make(map[string]*flight),
+		resolveSem: make(chan struct{}, maxFlights),
 	}
 	var eps []*endpoint
 	for _, s := range servers {
@@ -335,16 +342,21 @@ func (d *Encrypted) LookupNetIP(ctx context.Context, host string) ([]netip.Addr,
 
 // localDomains are never in the public DNS. A name in one of them says something
 // about a private network, or about a hidden service, so it is not sent to a DNS
-// operator (RFC 6762, 7686, 8375, 9476; "internal" is reserved by ICANN, "lan"
-// is what many routers use).
-var localDomains = []string{"local", "internal", "home.arpa", "lan", "onion", "alt"}
+// operator (RFC 6761, 6762, 7686, 8375, 9476; "internal" is reserved by ICANN,
+// "lan" is what many routers use).
+var localDomains = []string{"localhost", "invalid", "local", "internal", "home.arpa", "lan", "onion", "alt"}
 
 // Public reports whether host can have an address in the public DNS: it is a
-// well-formed name of at least two labels and not in one of localDomains.
+// well-formed name of at least two labels, not an IP literal, and not in one of
+// localDomains.
 func Public(host string) bool {
 	if len(host) > 253 || !strings.Contains(host, ".") {
 		return false
 	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	var lastLabel string
 	for label := range strings.SplitSeq(host, ".") {
 		if label == "" || len(label) > 63 {
 			return false
@@ -354,6 +366,19 @@ func Public(host string) bool {
 				return false
 			}
 		}
+		lastLabel = label
+	}
+	// All-numeric TLDs do not exist in the public DNS (and catch dotted-quad
+	// IPv4-like strings such as "0177.0.0.1").
+	allDigits := true
+	for _, c := range []byte(lastLabel) {
+		if c < '0' || c > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return false
 	}
 	for _, d := range localDomains {
 		if host == d || strings.HasSuffix(host, "."+d) {
@@ -369,6 +394,14 @@ func Public(host string) bool {
 func (d *Encrypted) resolve(host string) ([]netip.Addr, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), lookupTO)
 	defer cancel()
+	if d.resolveSem != nil {
+		select {
+		case d.resolveSem <- struct{}{}:
+			defer func() { <-d.resolveSem }()
+		case <-ctx.Done():
+			return nil, fmt.Errorf("resolver: overloaded: %w", ctx.Err())
+		}
+	}
 
 	ch := make(chan answer, 2)
 	for _, qt := range []dnsmessage.Type{dnsmessage.TypeAAAA, dnsmessage.TypeA} {
@@ -460,10 +493,13 @@ func (d *Encrypted) store(host string, e cacheEntry) {
 			delete(d.cache, k)
 		}
 	}
+	if d.closed {
+		return
+	}
 	d.cache[host] = e
 	if !d.sweeping {
 		d.sweeping = true
-		time.AfterFunc(sweepEvery, d.sweep)
+		d.sweepTimer = time.AfterFunc(sweepEvery, d.sweep)
 	}
 }
 
@@ -474,11 +510,17 @@ func (d *Encrypted) sweep() {
 	d.closeOldIdle()
 	d.cacheMu.Lock()
 	defer d.cacheMu.Unlock()
+	if d.closed {
+		d.sweeping = false
+		d.sweepTimer = nil
+		return
+	}
 	now := time.Now()
 	maps.DeleteFunc(d.cache, func(_ string, e cacheEntry) bool { return !now.Before(e.expires) })
 	if d.sweeping = len(d.cache) > 0; d.sweeping {
-		time.AfterFunc(sweepEvery, d.sweep)
+		d.sweepTimer = time.AfterFunc(sweepEvery, d.sweep)
 	} else {
+		d.sweepTimer = nil
 		d.cache = make(map[string]cacheEntry) // a map keeps the memory of deleted entries
 	}
 }
@@ -798,8 +840,18 @@ func (d *Encrypted) putIdle(c *tls.Conn) {
 	d.idle = append(d.idle, idleConn{c, time.Now().Add(idleTime)})
 }
 
-// Close releases pooled connections.
+// Close releases pooled connections and stops background cache sweeps.
 func (d *Encrypted) Close() {
+	d.cacheMu.Lock()
+	d.closed = true
+	if d.sweepTimer != nil {
+		d.sweepTimer.Stop()
+		d.sweepTimer = nil
+	}
+	d.sweeping = false
+	d.cache = make(map[string]cacheEntry)
+	d.cacheMu.Unlock()
+
 	d.idleMu.Lock()
 	defer d.idleMu.Unlock()
 	closeAll(d.idle)
@@ -866,6 +918,9 @@ func parseResponse(resp []byte, id uint16, name dnsmessage.Name, qt dnsmessage.T
 	}
 	if h.ID != id || !h.Response {
 		return nil, 0, false, errors.New("resolver: mismatched DNS response")
+	}
+	if h.Truncated {
+		return nil, 0, false, errors.New("resolver: truncated DNS response")
 	}
 	q, err := p.Question()
 	if err != nil || !strings.EqualFold(q.Name.String(), name.String()) || q.Type != qt {

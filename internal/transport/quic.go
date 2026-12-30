@@ -55,6 +55,9 @@ func serverQUICConfig() *quic.Config {
 }
 
 func clientQUICConfig(buffer int) *quic.Config {
+	if buffer <= 0 {
+		buffer = QUICReceiveBuffer
+	}
 	return &quic.Config{
 		KeepAlivePeriod:            15 * time.Second,
 		HandshakeIdleTimeout:       10 * time.Second,
@@ -98,36 +101,79 @@ func (l *QUICListener) Close() error { return l.ln.Close() }
 // DialQUIC establishes a client-side QUIC connection with ALPN h3.
 func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config, buffer int) (*quic.Conn, error) {
 	cfg := tlsCfg.Clone()
-	cfg.NextProtos = []string{ALPNH3}
-	cfg.MinVersion = tls.VersionTLS13
+	if host, _, err := net.SplitHostPort(addr); err == nil && cfg.ServerName == "" {
+		cfg.ServerName = host
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	addr, err := lookupUDP(ctx, addr)
+	addrs, err := lookupUDPAddrs(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
-	return quic.DialAddr(ctx, addr, cfg, clientQUICConfig(buffer))
+	return DialQUICAddrs(ctx, addrs, cfg, buffer)
 }
 
-// lookupUDP replaces the host name in addr by an address, preferably IPv4, as
-// quic.DialAddr would, which cannot be interrupted while it does.
-func lookupUDP(ctx context.Context, addr string) (string, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return "", err
-	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return "", err
-	}
-	best := ips[0]
-	for _, ip := range ips {
-		if ip.Unmap().Is4() {
-			best = ip
+// DialQUICAddrs is DialQUIC for a server whose addresses are known. It tries one
+// after the other; they share the time until the deadline of ctx.
+func DialQUICAddrs(ctx context.Context, addrs []string, tlsCfg *tls.Config, buffer int) (*quic.Conn, error) {
+	cfg := tlsCfg.Clone()
+	cfg.NextProtos = []string{ALPNH3}
+	cfg.MinVersion = tls.VersionTLS13
+	qcfg := clientQUICConfig(buffer)
+	var lastErr error
+	for i, target := range addrs {
+		attemptCtx := ctx
+		var attemptCancel context.CancelFunc
+		if len(addrs) > 1 && i < len(addrs)-1 {
+			if dl, ok := ctx.Deadline(); ok {
+				rem := time.Until(dl)
+				share := max(rem/time.Duration(len(addrs)-i), 2*time.Second)
+				if share < rem {
+					attemptCtx, attemptCancel = context.WithTimeout(ctx, share)
+				}
+			}
+		}
+		conn, err := quic.DialAddr(attemptCtx, target, cfg, qcfg)
+		if attemptCancel != nil {
+			attemptCancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
 			break
 		}
 	}
-	return net.JoinHostPort(best.Unmap().String(), port), nil
+	return nil, lastErr
+}
+
+// lookupUDPAddrs resolves addr into candidate ip:port targets (IPv4 first,
+// then IPv6) so IPv6-only or multi-homed paths still succeed if the first
+// candidate is unreachable.
+func lookupUDPAddrs(ctx context.Context, addr string) ([]string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, errors.New("transport: no addresses found for " + host)
+	}
+	var v4, v6 []string
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		target := net.JoinHostPort(ip.String(), port)
+		if ip.Is4() {
+			v4 = append(v4, target)
+		} else {
+			v6 = append(v6, target)
+		}
+	}
+	return append(v4, v6...), nil
 }
 
 // H3StreamConn adapts a hijacked server-side HTTP/3 stream to net.Conn.

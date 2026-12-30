@@ -70,6 +70,11 @@ func doFallback(conn net.Conn, remoteAddr net.Addr, alpn string) {
 	if addr == "" {
 		return
 	}
+	releaseSource, ok := fallbackBySource.Acquire(remoteAddr)
+	if !ok {
+		return
+	}
+	defer releaseSource()
 	if !tryAcquire(fallbackSem) {
 		return
 	}
@@ -113,7 +118,16 @@ func (h *httpFallback) current() *httputil.ReverseProxy {
 		log.Error("parse fallback addr", "err", err)
 		return nil
 	}
+	tr := &http.Transport{
+		Proxy:                 nil, // never honour HTTP_PROXY/HTTPS_PROXY for local fallback
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          256,
+		MaxConnsPerHost:       maxFallbackConns,
+	}
 	p := &httputil.ReverseProxy{
+		Transport: tr,
 		// Rewrite (unlike the deprecated Director) never adds
 		// X-Forwarded-* headers unless asked, so the fallback site does
 		// not learn client addresses, and hop-by-hop headers — including
@@ -130,9 +144,10 @@ func (h *httpFallback) current() *httputil.ReverseProxy {
 }
 
 func (h *httpFallback) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if p := h.current(); p != nil {
-		p.ServeHTTP(w, r)
+	p := h.current()
+	if p == nil {
+		http.NotFound(w, r)
 		return
 	}
-	http.NotFound(w, r)
+	p.ServeHTTP(w, r)
 }

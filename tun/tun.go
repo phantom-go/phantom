@@ -36,7 +36,8 @@
 //     that have only IPv6, by name.
 //   - Everything else is dropped, including what is meant for a private network.
 //
-// Nothing goes around the server. While that cannot be reached, connections fail.
+// Nothing goes past the server except what Config.Direct names. While the server
+// cannot be reached, connections fail.
 package tun
 
 import (
@@ -47,7 +48,9 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -57,6 +60,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 
 	"github.com/phantom-go/phantom/client"
+	"github.com/phantom-go/phantom/internal/resolver"
 )
 
 var (
@@ -89,6 +93,18 @@ type Config struct {
 	// as paused videos, by default 8. Each occupies up to 1.2 MB. For one more,
 	// that which was paused first is ended.
 	MaxPaused int
+
+	// Direct lists what does not go through the server: names, each of which
+	// stands for all below it too, addresses and prefixes such as
+	// "192.0.2.0/24". Those targets see the device's own address, and the network
+	// it is in sees that it uses them.
+	Direct []string
+	// DialDirect connects to them like net.Dialer.DialContext; network is "tcp" or
+	// "udp". There is no default: Direct needs it. It has to connect past the
+	// interface, and must not look up names here: it would get addresses that lead
+	// back here. On a phone TCP's keep-alive should be off, which wakes the radio
+	// every 15 s.
+	DialDirect func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // Dialer is what a Tunnel needs of a client.Client.
@@ -120,6 +136,8 @@ type Tunnel struct {
 	link   *link
 	stack  *stack.Stack
 	names  *names
+	direct atomic.Pointer[direct]
+	read   atomic.Uint64 // bytes of IP packets from the interface
 
 	ctx  context.Context // ended by Close
 	end  context.CancelFunc
@@ -177,6 +195,13 @@ func newTunnel(dev io.ReadWriteCloser, cfg Config, d dialer) (*Tunnel, error) {
 	if cfg.MTU < header.IPv4MinimumMTU {
 		return nil, fmt.Errorf("tun: MTU %d is less than %d", cfg.MTU, header.IPv4MinimumMTU)
 	}
+	if len(cfg.Direct) > 0 && cfg.DialDirect == nil {
+		return nil, errors.New("tun: Direct requires DialDirect to bypass the tunnel interface")
+	}
+	initialDirect, err := parseDirect(cfg.Direct)
+	if err != nil {
+		return nil, err
+	}
 	t := &Tunnel{
 		cfg:    cfg,
 		dialer: d,
@@ -187,13 +212,14 @@ func newTunnel(dev io.ReadWriteCloser, cfg Config, d dialer) (*Tunnel, error) {
 		conns:  make(map[*appConn]struct{}),
 		flows:  make(map[flowKey]*flow),
 	}
+	t.direct.Store(initialDirect)
 	t.ctx, t.end = context.WithCancel(context.Background())
 	if err := t.startStack(); err != nil {
 		t.end()
 		t.link.close()
 		return nil, fmt.Errorf("tun: %v", err)
 	}
-	go t.read()
+	go t.receive()
 	return t, nil
 }
 
@@ -203,8 +229,8 @@ func (t *Tunnel) startStack() tcpip.Error {
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
 	})
 	t.stack = s
-	rcv := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: tcpBuffer, Max: 2 * tcpBuffer}
-	snd := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: tcpBuffer, Max: 2 * tcpBuffer}
+	rcv := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4 << 10, Default: uploadBuffer, Max: 2 * uploadBuffer}
+	snd := tcpip.TCPSendBufferSizeRangeOption{Min: 4 << 10, Default: downloadBuffer, Max: 2 * downloadBuffer}
 	wait, linger := tcpip.TCPTimeWaitTimeoutOption(timeWait), tcpip.TCPLingerTimeoutOption(finWait)
 	for _, o := range []tcpip.SettableTransportProtocolOption{&rcv, &snd, &wait, &linger} {
 		if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, o); err != nil {
@@ -223,13 +249,13 @@ func (t *Tunnel) startStack() tcpip.Error {
 		return err
 	}
 	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nic}})
-	f := tcp.NewForwarder(s, tcpBuffer, maxHandshakes, t.acceptTCP)
+	f := tcp.NewForwarder(s, uploadBuffer, maxHandshakes, t.acceptTCP)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, f.HandlePacket)
 	return nil
 }
 
-// read distributes what the apps send, until the interface is closed.
-func (t *Tunnel) read() {
+// receive distributes what the apps send, until the interface is closed.
+func (t *Tunnel) receive() {
 	defer close(t.done)
 	b := make([]byte, t.link.headroom+t.cfg.MTU)
 	for {
@@ -242,6 +268,7 @@ func (t *Tunnel) read() {
 		if len(p) == 0 {
 			continue
 		}
+		t.read.Add(uint64(len(p)))
 		switch p[0] >> 4 {
 		case 4:
 			ip := header.IPv4(p)
@@ -260,31 +287,52 @@ func (t *Tunnel) read() {
 	}
 }
 
-// target returns what the server is to connect to for an address that an app
-// uses.
-func (t *Tunnel) target(a netip.Addr) (host string, ok bool) {
+// target returns the name or address that an app means by an address it uses,
+// using a single snapshot d of the Direct policy to avoid TOCTOU races and
+// stale private-name leaks after SetDirect removes a private domain.
+func (t *Tunnel) target(a netip.Addr, d *direct) (host string, isDirect bool, ok bool) {
 	if Prefix.Contains(a) {
-		return t.names.name(a)
+		name, found := t.names.name(a)
+		if !found {
+			return "", false, false
+		}
+		if d.has(name) {
+			return name, true, true
+		}
+		if resolver.Public(name) && !strings.HasSuffix(name, ".arpa") {
+			return name, false, true
+		}
+		return "", false, false
 	}
-	return a.String(), public(a)
+	host = a.String()
+	if d.has(host) {
+		return host, true, true
+	}
+	return host, false, public(a)
 }
 
 // public reports whether a can be on the internet. Others would mean something
 // else to the server than to the app.
 func public(a netip.Addr) bool {
 	return a.IsGlobalUnicast() && !a.IsPrivate() && a.As4() != [4]byte{255, 255, 255, 255} &&
-		!sharedAddresses.Contains(a) && !thisNetwork.Contains(a)
+		!sharedAddresses.Contains(a) && !thisNetwork.Contains(a) &&
+		!reservedAddresses.Contains(a) && !ietfProtocolAddresses.Contains(a)
 }
 
 var (
-	sharedAddresses = netip.MustParsePrefix("100.64.0.0/10") // RFC 6598
-	thisNetwork     = netip.MustParsePrefix("0.0.0.0/8")
+	sharedAddresses       = netip.MustParsePrefix("100.64.0.0/10") // RFC 6598
+	thisNetwork           = netip.MustParsePrefix("0.0.0.0/8")
+	reservedAddresses     = netip.MustParsePrefix("240.0.0.0/4")
+	ietfProtocolAddresses = netip.MustParsePrefix("192.0.0.0/24")
 )
 
 // Status describes a Tunnel at one moment.
 type Status struct {
 	TCP int // connections of apps
 	UDP int // UDP sockets of apps
+	// Sent and Received count the bytes that apps have sent and received so far,
+	// with the headers of their packets.
+	Sent, Received uint64
 }
 
 // Status returns the current status. That of the connection to the server is the
@@ -292,7 +340,7 @@ type Status struct {
 func (t *Tunnel) Status() Status {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return Status{TCP: len(t.slots), UDP: t.sockets}
+	return Status{TCP: len(t.slots), UDP: t.sockets, Sent: t.read.Load(), Received: t.link.sent.Load()}
 }
 
 // Wait returns when the tunnel no longer carries anything, with the reason: the
@@ -314,10 +362,11 @@ func (t *Tunnel) Close() error {
 		t.closed = true
 		t.mu.Unlock()
 		t.end()
-		t.watch.stop()
 		// First the interface: whatever ends a connection sends a packet, and
-		// waits for room if the interface takes nothing.
+		// waits for room if the interface takes nothing. The watch ends
+		// connections too.
 		t.closeErr = t.link.close()
+		t.watch.stop()
 		<-t.done
 		finished := make(chan struct{})
 		go func() { t.work.Wait(); close(finished) }()

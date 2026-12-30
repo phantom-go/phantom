@@ -38,6 +38,8 @@ type link struct {
 	closed   chan struct{}
 	written  chan struct{} // closed when the goroutine has ended
 
+	sent atomic.Uint64 // bytes of IP packets given to the interface
+
 	mu   sync.RWMutex // held for reading while something is put into queue
 	gone bool         // nobody takes anything out of it any more
 }
@@ -96,12 +98,15 @@ func (l *link) send(fill func([]byte) []byte) error {
 	b := fill((*p)[:l.headroom])
 	if l.headroom > 0 { // the address family, as macOS and iOS number them
 		family := byte(2)
-		if b[l.headroom]>>4 == 6 {
+		if len(b) > l.headroom && b[l.headroom]>>4 == 6 {
 			family = 30
 		}
 		b[0], b[1], b[2], b[3] = 0, 0, 0, family
 	}
 	_, err := l.dev.Write(b)
+	if err == nil {
+		l.sent.Add(uint64(len(b) - l.headroom))
+	}
 	return err
 }
 

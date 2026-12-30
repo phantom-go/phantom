@@ -81,28 +81,34 @@ func TestV2WrongPasswordStreamsStillBan(t *testing.T) {
 // v1.3.1 bug: idle connections from ONE source filled every global slot.
 func TestV2PerSourceHandshakeLimit(t *testing.T) {
 	h := startServer(t, 1000)
-	var conns []net.Conn
-	defer func() {
-		for _, c := range conns {
-			c.Close()
+	source := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
+	// An idle connection holds its slot only for so long, and on a busy machine
+	// the attempt may come too late: then it says nothing.
+	for tries := 1; ; tries++ {
+		for i := 0; i < maxPendingPerSource; i++ {
+			c, err := net.Dial("tcp", h.addr)
+			if err != nil {
+				t.Fatalf("attacker conn %d: %v", i, err)
+			}
+			defer c.Close()
 		}
-	}()
-	for i := 0; i < maxPendingPerSource; i++ {
+		for i := 0; i < 100 && pendingBySource.InUse(source) < maxPendingPerSource; i++ {
+			time.Sleep(time.Millisecond)
+		}
+		full := pendingBySource.InUse(source) == maxPendingPerSource
 		c, err := tls.Dial("tcp", h.addr, h.tlsCli)
 		if err != nil {
-			t.Fatalf("attacker conn %d: %v", i, err)
+			if full {
+				break // the same source is now at its limit
+			}
+		} else {
+			c.Close()
+			if full && pendingBySource.InUse(source) == maxPendingPerSource {
+				t.Fatal("source above its limit was still served")
+			}
 		}
-		conns = append(conns, c)
-	}
-	time.Sleep(100 * time.Millisecond)
-
-	// The same source is now at its limit...
-	if c, err := tls.Dial("tcp", h.addr, h.tlsCli); err == nil {
-		c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		_, rerr := c.Read(make([]byte, 1))
-		c.Close()
-		if rerr == nil || isTimeout(rerr) {
-			t.Fatal("source above its limit was still served")
+		if tries == 20 {
+			t.Fatal("the limit was never reached")
 		}
 	}
 	// ...but another source is unaffected.

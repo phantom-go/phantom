@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -56,7 +57,7 @@ func TestParseLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Config{Server: "192.0.2.1:443", Password: "pw", Transport: "quic", SkipVerify: true, PinnedCertSHA256: pin}); *cfg != want {
+	if want := (Config{Server: "192.0.2.1:443", Password: "pw", Transport: "quic", SkipVerify: true, PinnedCertSHA256: pin}); !reflect.DeepEqual(*cfg, want) {
 		t.Errorf("got %+v, want %+v", *cfg, want)
 	}
 	if _, err := ParseLink("phantom://pw@192.0.2.1:443?allowInsecure=1"); err == nil {
@@ -138,7 +139,7 @@ func TestReset(t *testing.T) {
 func TestResetDuringDial(t *testing.T) {
 	var dials atomic.Int64
 	first := make(chan struct{})
-	p := newPool(1, 1, 16, time.Minute, func(ctx context.Context) (session, error) {
+	p := newPool(1, 1, 16, time.Minute, func(ctx, _ context.Context) (session, error) {
 		if dials.Add(1) == 1 {
 			close(first)
 			<-ctx.Done() // the network is gone
@@ -159,7 +160,7 @@ func TestResetDuringDial(t *testing.T) {
 // ctx ends the wait of one caller, not the dial the others wait for.
 func TestCallerGivesUp(t *testing.T) {
 	release := make(chan struct{})
-	p := newPool(1, 1, 16, time.Minute, func(ctx context.Context) (session, error) {
+	p := newPool(1, 1, 16, time.Minute, func(ctx, _ context.Context) (session, error) {
 		select {
 		case <-release:
 			return newFakeSession(1), nil
@@ -190,7 +191,7 @@ func TestFailedDialUsesFreedRoom(t *testing.T) {
 	full := newFakeSession(1)
 	full.limit = 1
 	var dials atomic.Int64
-	p := newPool(1, 2, 16, time.Minute, func(context.Context) (session, error) {
+	p := newPool(1, 2, 16, time.Minute, func(_, _ context.Context) (session, error) {
 		if dials.Add(1) == 1 {
 			return full, nil
 		}
@@ -227,7 +228,7 @@ func TestFailedDialUsesFreedRoom(t *testing.T) {
 
 // Without a connection nothing wakes the program; with one, it is looked after.
 func TestNoTimerWithoutConnection(t *testing.T) {
-	p := newPool(1, 1, 16, time.Minute, func(context.Context) (session, error) { return newFakeSession(1), nil })
+	p := newPool(1, 1, 16, time.Minute, func(_, _ context.Context) (session, error) { return newFakeSession(1), nil })
 	defer p.Close()
 	timer := func() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.timer != nil }
 	if timer() {
@@ -251,7 +252,7 @@ func TestNoTimerWithoutConnection(t *testing.T) {
 // With a negative IdleTimeout a connection is made without any request.
 func TestAlwaysOn(t *testing.T) {
 	var dials atomic.Int64
-	p := newPool(1, 1, 16, 0, func(context.Context) (session, error) { dials.Add(1); return newFakeSession(1), nil })
+	p := newPool(1, 1, 16, 0, func(_, _ context.Context) (session, error) { dials.Add(1); return newFakeSession(1), nil })
 	p.check()
 	p.mu.Lock()
 	a := p.attempt

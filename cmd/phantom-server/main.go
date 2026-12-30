@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -52,8 +53,7 @@ const (
 	// probeIdleTimeout bounds how long a connection that has sent nothing
 	// may stay open while we wait for its first byte. 60s mirrors nginx's
 	// default client_header_timeout, so the timing is indistinguishable
-	// from the fallback web server, and exceeds smux's 10s keep-alive so a
-	// freshly dialled but idle client session is not mistaken for a probe.
+	// from the fallback web server.
 	probeIdleTimeoutDefault = 60 * time.Second
 	// fallbackIdleTimeout bounds silent fallback (probe) connections.
 	fallbackIdleTimeout = 2 * time.Minute
@@ -66,13 +66,25 @@ const (
 	maxPendingPerSource  = 64
 	maxPendingPerSession = 64
 	// maxFallbackConns caps concurrent connections proxied to the
-	// fallback web server so a probe flood cannot exhaust its sockets.
-	maxFallbackConns = 2048
+	// fallback web server so a probe flood cannot exhaust its sockets;
+	// maxFallbackPerSource caps them per source IP (IPv6: /64).
+	maxFallbackConns     = 2048
+	maxFallbackPerSource = 64
+	// maxActiveStreamsPerSession and maxUDPPerSession prevent a single
+	// authenticated session from exhausting file descriptors or goroutines.
+	// phantom-client serves up to 4096 connections of apps over one session,
+	// and new streams beyond the limit wait without an error, so it is higher.
+	maxActiveStreamsPerSession = 8192
+	maxUDPPerSession           = 1024
 	// maxUDPTargetsPerStream caps the destinations one UDP association
 	// remembers; when full, idle (udpTargetIdle) or least recently used
 	// destinations are forgotten to make room.
 	maxUDPTargetsPerStream = 256
 	udpTargetIdle          = 60 * time.Second
+	// muxIdleTimeout closes the session of a phantom-client that has vanished:
+	// it carries nothing, its streams have run into their own timeouts, and
+	// nothing has come from it.
+	muxIdleTimeout = 10 * time.Minute
 	// shutdownGrace bounds how long shutdown waits for live sessions.
 	shutdownGrace = 30 * time.Second
 )
@@ -93,9 +105,10 @@ var (
 )
 
 var (
-	pendingSem      = make(chan struct{}, maxPendingHandshakes)
-	pendingBySource = auth.NewConcurrencyLimiter(maxPendingPerSource)
-	fallbackSem     = make(chan struct{}, maxFallbackConns)
+	pendingSem       = make(chan struct{}, maxPendingHandshakes)
+	pendingBySource  = auth.NewConcurrencyLimiter(maxPendingPerSource)
+	fallbackSem      = make(chan struct{}, maxFallbackConns)
+	fallbackBySource = auth.NewConcurrencyLimiter(maxFallbackPerSource)
 )
 
 // trojanNotice is logged at startup and on the first trojan:// connection.
@@ -152,8 +165,8 @@ func main() {
 		log.Error("load config", "err", err)
 		os.Exit(1)
 	}
-	if config.InsecurePermissions(*configPath) {
-		log.Warn("config file is readable by other users and contains passwords; run: chmod 640 " + *configPath)
+	if config.InsecureServerPermissions(*configPath) {
+		log.Warn("config file is group-writable or readable by other users and contains passwords; run: chmod 640 " + *configPath)
 	}
 	if os.Geteuid() == 0 {
 		log.Warn("running as root; run phantom-server as an unprivileged user with CAP_NET_BIND_SERVICE (the installer does this)")
@@ -208,8 +221,10 @@ func main() {
 	webFallback := &httpFallback{}
 
 	var wg sync.WaitGroup
+	var shutdownMu sync.Mutex
 	var shuttingDown atomic.Bool
 	var closers []func()
+	var httpShutdownDone chan struct{}
 
 	switch {
 	case quicEnabled:
@@ -221,26 +236,30 @@ func main() {
 		closers = append(closers, func() { ql.Close() })
 		log.Info("listening on QUIC (HTTP/3)", "addr", cfg.Server.Listen, "version", version)
 		h := &h3Handler{auth: authenticator, limiter: limiter, metrics: m, fallback: webFallback, local: ql.Addr()}
-		go handleSignals(*configPath, cfg, certs, authenticator, m, &shuttingDown, closers)
+		go handleSignals(*configPath, cfg, certs, authenticator, m, &shutdownMu, &shuttingDown, closers)
 		serveQUIC(ql, &wg, h)
 
 	case cfg.Server.Transport == "ws":
 		// In WebSocket mode visitors are served by Go's own HTTP server,
 		// which speaks HTTP/2 genuinely (it sends its SETTINGS at once).
 		tlsCfg.NextProtos = []string{"h2", "http/1.1"}
-		ln, err := tls.Listen("tcp", cfg.Server.Listen, tlsCfg)
+		tcp, err := transport.ListenTCP(cfg.Server.Listen)
 		if err != nil {
 			log.Error("listen", "err", err)
 			os.Exit(1)
 		}
+		ln := tls.NewListener(tcp, tlsCfg)
 		log.Info("listening on TCP (WebSocket mode)", "addr", cfg.Server.Listen, "path", cfg.Server.WSPath, "version", version)
 		httpServer := &http.Server{
 			Handler: wsHandler(cfg, webFallback, limiter, func(c net.Conn) {
+				shutdownMu.Lock()
 				if shuttingDown.Load() {
+					shutdownMu.Unlock()
 					c.Close()
 					return
 				}
 				wg.Add(1)
+				shutdownMu.Unlock()
 				go func() {
 					defer wg.Done()
 					handleSession(c, authenticator, limiter, m)
@@ -251,23 +270,28 @@ func main() {
 			MaxHeaderBytes:    16 << 10,
 			ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelDebug),
 		}
+		httpShutdownDone = make(chan struct{})
 		closers = append(closers, func() {
+			defer close(httpShutdownDone)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = httpServer.Shutdown(ctx)
 			cancel()
 		})
-		go handleSignals(*configPath, cfg, certs, authenticator, m, &shuttingDown, closers)
+		go handleSignals(*configPath, cfg, certs, authenticator, m, &shutdownMu, &shuttingDown, closers)
 		_ = httpServer.Serve(ln)
+		if shuttingDown.Load() {
+			<-httpShutdownDone
+		}
 
 	default:
-		ln, err := transport.ListenTLS("tcp", cfg.Server.Listen, tlsCfg)
+		ln, err := transport.ListenTLS(cfg.Server.Listen, tlsCfg)
 		if err != nil {
 			log.Error("listen", "err", err)
 			os.Exit(1)
 		}
 		closers = append(closers, func() { ln.Close() })
 		log.Info("listening on TCP", "addr", cfg.Server.Listen, "version", version)
-		go handleSignals(*configPath, cfg, certs, authenticator, m, &shuttingDown, closers)
+		go handleSignals(*configPath, cfg, certs, authenticator, m, &shutdownMu, &shuttingDown, closers)
 		acceptLoop(ln, &wg, func(c net.Conn) {
 			handleSession(c, authenticator, limiter, m)
 		})
@@ -275,6 +299,33 @@ func main() {
 
 	waitTimeout(&wg, shutdownGrace)
 	log.Info("shutdown complete")
+}
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	if r.Method != http.MethodGet || r.ProtoMajor != 1 {
+		return false
+	}
+	if r.Header.Get("Sec-WebSocket-Key") == "" {
+		return false
+	}
+	var hasUpgrade, hasConn bool
+	for _, v := range r.Header.Values("Upgrade") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "websocket") {
+				hasUpgrade = true
+				break
+			}
+		}
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				hasConn = true
+				break
+			}
+		}
+	}
+	return hasUpgrade && hasConn
 }
 
 // wsHandler hands WebSocket connections on ws_path to serve and every other
@@ -285,7 +336,7 @@ func main() {
 // the website would not send.
 func wsHandler(cfg *config.Config, website http.Handler, limiter *auth.RateLimiter, serve func(net.Conn)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != cfg.Server.WSPath || limiter.IsBanned(transport.ClientAddr(r, cfg.Server.TrustProxyHeaders)) {
+		if r.URL.Path != cfg.Server.WSPath || !isWebSocketUpgrade(r) || limiter.IsBanned(transport.ClientAddr(r, cfg.Server.TrustProxyHeaders)) {
 			website.ServeHTTP(w, r)
 			return
 		}
@@ -298,7 +349,7 @@ func wsHandler(cfg *config.Config, website http.Handler, limiter *auth.RateLimit
 	})
 }
 
-func handleSignals(configPath string, cfg *config.Config, certs *certStore, authenticator auth.Authenticator, m *metrics.Metrics, shuttingDown *atomic.Bool, closers []func()) {
+func handleSignals(configPath string, cfg *config.Config, certs *certStore, authenticator auth.Authenticator, m *metrics.Metrics, shutdownMu *sync.Mutex, shuttingDown *atomic.Bool, closers []func()) {
 	log.Info("native protocol: phantom://. " + trojanNotice)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
@@ -306,7 +357,9 @@ func handleSignals(configPath string, cfg *config.Config, certs *certStore, auth
 		if s != syscall.SIGHUP {
 			logStats(m)
 			log.Info("shutting down")
+			shutdownMu.Lock()
 			shuttingDown.Store(true)
+			shutdownMu.Unlock()
 			for _, c := range closers {
 				c()
 			}
@@ -317,6 +370,7 @@ func handleSignals(configPath string, cfg *config.Config, certs *certStore, auth
 			log.Error("reload refused; the previous users, certificate and website stay in use", "err", err)
 			continue
 		}
+		m.Prune(authenticator.Verify)
 		logStats(m)
 		log.Info("users, certificate and website reloaded")
 	}
@@ -337,6 +391,18 @@ func reload(path string, cfg *config.Config, certs *certStore, authenticator aut
 	setFallbacks(newCfg.Server.FallbackAddr)
 	if newCfg.Server.Listen != cfg.Server.Listen {
 		log.Warn("listen address change requires restart", "current", cfg.Server.Listen, "ignored", newCfg.Server.Listen)
+	}
+	if newCfg.Server.Transport != cfg.Server.Transport {
+		log.Warn("transport change requires restart", "current", cfg.Server.Transport, "ignored", newCfg.Server.Transport)
+	}
+	if newCfg.Server.WSPath != cfg.Server.WSPath {
+		log.Warn("ws_path change requires restart", "current", cfg.Server.WSPath, "ignored", newCfg.Server.WSPath)
+	}
+	if newCfg.Server.AllowPrivateTargets != cfg.Server.AllowPrivateTargets {
+		log.Warn("allow_private_targets change requires restart", "current", cfg.Server.AllowPrivateTargets, "ignored", newCfg.Server.AllowPrivateTargets)
+	}
+	if newCfg.Server.TrustProxyHeaders != cfg.Server.TrustProxyHeaders {
+		log.Warn("trust_proxy_headers change requires restart", "current", cfg.Server.TrustProxyHeaders, "ignored", newCfg.Server.TrustProxyHeaders)
 	}
 	return nil
 }

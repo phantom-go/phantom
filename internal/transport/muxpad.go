@@ -13,6 +13,7 @@ package transport
 import (
 	"encoding/binary"
 	"net"
+	"sync"
 	"sync/atomic"
 )
 
@@ -27,6 +28,7 @@ type MuxPadConn struct {
 	net.Conn
 	version byte
 	pending atomic.Int64
+	wmu     sync.Mutex
 }
 
 // NewMuxPadConn wraps c for a session of the given smux version.
@@ -48,9 +50,11 @@ func (c *MuxPadConn) pad(n int) {
 	}
 }
 
-// Write receives exactly one frame per call: smux writes them one by one from
-// a single goroutine.
+// Write serializes frame + padding emission so MuxPadConn is safe even when
+// wrapped by PulseConn (whose NOP replies write concurrently with smux).
 func (c *MuxPadConn) Write(b []byte) (int, error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
 	n, err := c.Conn.Write(b)
 	if err != nil || c.pending.Load() == 0 {
 		return n, err
@@ -77,13 +81,14 @@ func (c *MuxPadConn) PadStream(st net.Conn) net.Conn { return &padStream{Conn: s
 type padStream struct {
 	net.Conn
 	sess   *MuxPadConn
-	writes int
+	writes atomic.Int32
 }
 
 func (s *padStream) Write(b []byte) (int, error) {
-	if s.writes < ShapedWrites && len(b) > 0 {
-		s.sess.pad(ServerPadding(s.writes, len(b)))
-		s.writes++
+	if len(b) > 0 {
+		if w := int(s.writes.Add(1) - 1); w < ShapedWrites {
+			s.sess.pad(ServerPadding(w, len(b)))
+		}
 	}
 	return s.Conn.Write(b)
 }

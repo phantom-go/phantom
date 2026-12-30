@@ -86,7 +86,10 @@ var ErrNotHeader = errors.New("not a phantom/trojan header")
 // before the website answered it — an easy timing fingerprint.
 func ParseHeader(r io.Reader) (*Header, error) {
 	sp := scratchPool.Get().(*scratch)
-	defer scratchPool.Put(sp)
+	defer func() {
+		clear(sp[:])
+		scratchPool.Put(sp)
+	}()
 	fixed := sp[:HashLength+2+1]
 	if err := readHeaderPrefix(r, fixed); err != nil {
 		return nil, err
@@ -144,7 +147,7 @@ func validPrefixByte(i int, b byte) bool {
 	case i == HashLength+1:
 		return b == '\n'
 	default:
-		return true // command byte
+		return b == CmdConnect || b == CmdUDP || b == CmdMux
 	}
 }
 
@@ -230,9 +233,12 @@ func WriteHeader(w io.Writer, h *Header) error {
 	sp := scratchPool.Get().(*scratch)
 	buf, err := AppendHeader(sp[:0], h)
 	if err != nil {
+		clear(sp[:])
+		scratchPool.Put(sp)
 		return err
 	}
 	if _, err = w.Write(buf); err == nil {
+		clear(sp[:])
 		scratchPool.Put(sp)
 	}
 	return err
@@ -308,6 +314,9 @@ func readUDPPacket(r io.Reader, buf []byte) (Address, []byte, error) {
 		return Address{}, nil, err
 	}
 	if _, err := io.CopyN(io.Discard, r, int64(length-len(payload))); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return Address{}, nil, err
 	}
 	return addr, payload, nil

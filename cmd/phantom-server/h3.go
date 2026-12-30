@@ -78,7 +78,11 @@ func (h *h3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	conn := &transport.H3StreamConn{Str: str, Local: h.local, Remote: remote}
 	// Same as an smux stream of an authenticated session: a stream request
 	// (command + address), then payload.
-	handleStream(conn, newUser(hash, h.metrics), func() {}, shapeStream)
+	if !tryAcquire(pendingSem) {
+		conn.Close()
+		return
+	}
+	handleStream(conn, newUser(hash, h.metrics, h.auth), func() { <-pendingSem }, shapeStream)
 }
 
 func udpAddrFromString(s string) net.Addr {
@@ -113,11 +117,18 @@ func serveQUIC(ln *transport.QUICListener, wg *sync.WaitGroup, h *h3Handler) {
 			continue
 		}
 		backoff = 0
+		remote := conn.RemoteAddr()
+		releaseSource, ok := pendingBySource.Acquire(remote)
+		if !ok {
+			_ = conn.CloseWithError(0, "")
+			continue
+		}
 		// Banned sources are still served as a website (the handler only
 		// refuses Phantom streams), exactly like the TCP path.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer releaseSource()
 			_ = srv.ServeQUICConn(conn)
 		}()
 	}

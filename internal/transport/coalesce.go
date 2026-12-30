@@ -74,6 +74,7 @@ func (c *CoalesceConn) Write(b []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	n := len(b)
+	written := 0
 	if len(c.buf) > 0 && len(c.buf)+len(b) >= coalesceMax {
 		k := coalesceMax - len(c.buf)
 		c.buf = append(c.buf, b[:k]...)
@@ -82,12 +83,14 @@ func (c *CoalesceConn) Write(b []byte) (int, error) {
 		if !c.flushLocked(true) {
 			return 0, c.err
 		}
+		written = k
 	}
 	if len(b) >= coalesceMax {
 		// Bulk data: no copy, no delay.
-		if _, err := c.Conn.Write(b); err != nil {
+		nw, err := c.Conn.Write(b)
+		if err != nil {
 			c.err = err
-			return 0, err
+			return written + nw, err
 		}
 		return n, nil
 	}
@@ -161,9 +164,12 @@ func (c *CoalesceConn) flushLocked(keep bool) bool {
 	return c.err == nil
 }
 
-// Close closes the connection first — that also unblocks a flush stuck on a
-// dead peer — and then drops anything still buffered.
+// Close aborts any blocked underlying write first (crypto/tls Close acquires
+// its own write lock to send closeNotify, so SetWriteDeadline is needed to
+// break a flush stuck on a dead TLS peer), closes the connection, and drops
+// anything still buffered.
 func (c *CoalesceConn) Close() error {
+	_ = c.Conn.SetWriteDeadline(time.Unix(1, 0))
 	err := c.Conn.Close()
 	c.mu.Lock()
 	c.closed = true

@@ -3,6 +3,48 @@
 Format: [Keep a Changelog](https://keepachangelog.com/). Versions:
 [Semantic Versioning](https://semver.org/).
 
+## [3.4.0] - 2026-12-30
+
+Protocol 0.4, with one rule added about when nothing is carried. It works with all
+versions since 3.0, in any combination; less battery use needs the new
+phantom-server.
+
+### Added
+- `client`: `KeepAlive` says how often the server is asked for a sign of life. A
+  negative one asks only together with something that is sent anyway, for phones.
+- `client`: `NetworkChanged` replaces connections from a network that the device
+  has left. What is under way in one that still exists has half a minute to finish.
+- `client`: `Lookup` finds the server's addresses in another way than the system.
+- `tun`: `Direct` lists names and addresses that do not go through the server.
+  `Status` counts the traffic.
+
+### Fixed
+- phantom-client: after a computer had been asleep, or when something on the way
+  had forgotten the connection, requests failed for up to a minute. Now a new
+  connection is made after 1.5 s without an answer, and they wait for it.
+- phantom-server: SSRF guard now rejects zoned IPv6 addresses (e.g.
+  `64:ff9b::...%eth0`) and additional IANA special-purpose/transition prefixes;
+  rate limiter enforces its entry cap strictly when full of active bans; SIGHUP
+  revocation now terminates active multiplexed sessions on the next stream;
+  WebSocket non-upgrade requests on `ws_path` fall back cleanly to the website;
+  invalid command bytes in the TCP handshake prefix fail immediately.
+- phantom-client / transport / tun: fixed IPv6 WebSocket dialing and IPv6
+  SOCKS5 `UDP ASSOCIATE` replies; validated SOCKS5 UDP headers before locking
+  onto a client port; prevented stale private names removed from `tun.Direct`
+  from leaking to the server; hardened `docs/install.sh` domain validation,
+  fail-closed checksum verification, and atomic password management.
+
+### Changed
+- A configuration file with a field that does not exist, for example a misspelled
+  one, is refused. Until now it was ignored.
+- phantom-server: one connection of a client carries at most 8192 streams, 1024 of
+  them UDP.
+- phantom-server no longer sends anything while there is nothing to carry. Until
+  now it sent a small packet every 10 s, which woke up phones, and so did the
+  keep-alive of TCP every 15 s.
+- phantom-server keeps the connection of a client that has vanished for up to 10
+  minutes after its last stream has ended, instead of 1.
+
 ## [3.3.0] - 2026-12-29
 
 Protocol unchanged (0.4). Update phantom-server as well as phantom-client, in any

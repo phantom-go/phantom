@@ -19,7 +19,7 @@ func holBlocked(t *testing.T, version int) bool {
 	defer srv.Close()
 
 	go func() {
-		s, err := AcceptMuxSessionVersion(srv, byte(version))
+		s, _, err := AcceptMuxSessionVersion(srv, byte(version))
 		if err != nil {
 			return
 		}

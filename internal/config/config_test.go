@@ -176,3 +176,48 @@ func TestClientRequiresServerIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestInsecurePermissionsChecksGroupBits(t *testing.T) {
+	dir := t.TempDir()
+	check := func(mode os.FileMode, wantClient, wantServer bool) {
+		t.Helper()
+		p := filepath.Join(dir, mode.String())
+		if err := os.WriteFile(p, []byte("{}"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		if got := InsecurePermissions(p); got != wantClient {
+			t.Errorf("mode %o: InsecurePermissions=%v, want %v", mode, got, wantClient)
+		}
+		if got := InsecureServerPermissions(p); got != wantServer {
+			t.Errorf("mode %o: InsecureServerPermissions=%v, want %v", mode, got, wantServer)
+		}
+	}
+	check(0o600, false, false)
+	check(0o640, true, false)
+	check(0o660, true, true)
+	check(0o604, true, true)
+}
+
+func TestLoadRejectsUnknownFields(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	data := `{"client":{"server_addr":"example.com:443","password":"pw","socks5_addr":"127.0.0.1:1080","pined_cert_sha256":"` + testPin + `"}}`
+	if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadClient(p); err == nil {
+		t.Fatal("expected unknown field pined_cert_sha256 to be rejected")
+	}
+}
+
+func TestParseLinkWSDefaultPathPropagated(t *testing.T) {
+	c, err := ParseLink("phantom://pw@example.com:443?type=ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.WSPath != LegacyWSPath {
+		t.Fatalf("WSPath = %q, want %q", c.WSPath, LegacyWSPath)
+	}
+}

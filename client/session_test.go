@@ -201,7 +201,7 @@ func TestRefusedPause(t *testing.T) {
 func TestPoolWaitersShareFailure(t *testing.T) {
 	down := errors.New("down")
 	var dials atomic.Int64
-	p := newPool(1, 1, 16, time.Minute, func(context.Context) (session, error) {
+	p := newPool(1, 1, 16, time.Minute, func(_, _ context.Context) (session, error) {
 		dials.Add(1)
 		time.Sleep(100 * time.Millisecond)
 		return nil, down

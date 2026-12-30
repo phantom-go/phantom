@@ -424,7 +424,7 @@ func TestNames(t *testing.T) {
 		t.Errorf("%d %d %d names", len(n.byName), len(n.byAddr), n.recent.Len())
 	}
 	for _, q := range [][]byte{nil, {1}, make([]byte, 12), bytes.Repeat([]byte{0xff}, 40), query(t, "x.example", dnsmessage.TypeA)[:20]} {
-		if n.answer(q) != nil {
+		if n.answer(q, notDirect) != nil {
 			t.Errorf("an answer to % x", q)
 		}
 	}
@@ -541,19 +541,27 @@ func TestPaused(t *testing.T) {
 		if target == "8.8.4.4:80" {
 			return echo(c, "")
 		}
-		b := make([]byte, 32<<10)
-		for {
-			if _, err := c.Write(b); err != nil {
-				return err
-			}
-		}
+		_, err := c.Write(make([]byte, 4<<20)) // one write, so that it waits once
+		return err
 	}}
 	p := newPhone(t, Config{MaxPaused: 2}, s)
+	waiting := func() (n int) {
+		p.tun.mu.Lock()
+		defer p.tun.mu.Unlock()
+		for c := range p.tun.conns {
+			if c.since.Load() != 0 {
+				n++
+			}
+		}
+		return n
+	}
 	silent := p.mustDial(netip.MustParseAddrPort("8.8.4.4:80"))
 	var paused []*gonet.TCPConn
-	for range 5 {
+	for i := range 5 {
 		paused = append(paused, p.mustDial(netip.MustParseAddrPort("8.8.8.8:80")))
-		time.Sleep(50 * time.Millisecond) // until the buffers are full
+		for waiting() <= i { // so that they are paused in this order
+			time.Sleep(time.Millisecond)
+		}
 	}
 	back := func(d time.Duration) { // as if that much time had passed
 		p.tun.mu.Lock()
@@ -606,10 +614,19 @@ func TestNothingLeftOfConns(t *testing.T) {
 		runtime.ReadMemStats(&m)
 		return m.HeapObjects
 	}
+	// What other tests have left behind can add some at any time, but not every
+	// time.
 	const n = 300
 	before := objects(n)
-	if after := objects(n); after > before+2*n {
-		t.Errorf("%d objects more after %d connections", after-before, n)
+	for i := 1; ; i++ {
+		after := objects(n)
+		if after <= before+2*n {
+			return
+		}
+		if i == 3 {
+			t.Fatalf("%d objects more after %d connections", after-before, n)
+		}
+		before = after
 	}
 }
 

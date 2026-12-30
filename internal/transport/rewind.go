@@ -78,6 +78,7 @@ func (c *RewindConn) Commit() {
 		return
 	}
 	c.bufFull = true
+	clear(c.buf.Bytes())
 	c.buf = bytes.Buffer{}
 }
 

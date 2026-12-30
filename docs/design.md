@@ -25,8 +25,9 @@ application -> SOCKS5 -> phantom-client
   package for other programs. phantom-client adds SOCKS5 and its settings.
 - `tun`: carries the traffic of a virtual network interface through `client`, for
   apps that cover a whole device. DNS queries are answered on the device with
-  addresses that stand for names, so none leaves it. It is a Go module of its own:
-  its TCP stack (gVisor) is not a dependency of the server or of phantom-client.
+  addresses that stand for names, so none leaves it, except for names on a list of
+  what is to be reached directly. It is a Go module of its own: its TCP stack
+  (gVisor) is not a dependency of the server or of phantom-client.
 - `protocol`: wire format, for Phantom and Trojan. Knows nothing of the layers
   around it.
 - `auth`: password hashes, reloadable, and the limits on failed logins.
@@ -35,6 +36,8 @@ application -> SOCKS5 -> phantom-client
     not a client.
   - `MuxStream` tells the peer when a stream is abandoned, so a cancelled
     transfer ends at once on both sides.
+  - `PulseConn` replaces smux's keep-alive: only the client asks whether the other
+    side is still there, and an idle connection sends nothing.
   - `CoalesceConn` merges small writes within 300 µs into one TLS record.
   - `ShapeConn` pads the first three writes in each direction of a stream.
   - `PadRecords`, `MuxPadConn` pad the server's first answer to Trojan clients,
@@ -48,5 +51,5 @@ application -> SOCKS5 -> phantom-client
 
 ## Not planned
 
-Routing rules, panels and billing, multi-node management, streaming unlock,
-region-specific evasion.
+Routing rules other than that list, panels and billing, multi-node management,
+streaming unlock, region-specific evasion.

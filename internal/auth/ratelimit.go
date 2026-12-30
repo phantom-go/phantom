@@ -18,19 +18,20 @@ const DefaultMaxEntries = 100_000
 
 // RateLimiter tracks authentication failures per IP and bans abusive sources.
 type RateLimiter struct {
-	mu          sync.Mutex
-	failures    map[string]*failureRecord
-	maxFailures int
-	maxEntries  int
-	window      time.Duration
-	banDuration time.Duration
-	stopChan    chan struct{}
+	mu            sync.Mutex
+	failures      map[string]*failureRecord
+	maxFailures   int
+	maxEntries    int
+	window        time.Duration
+	banDuration   time.Duration
+	lastEvictFail time.Time
+	closeOnce     sync.Once
+	stopChan      chan struct{}
 }
 
 type failureRecord struct {
 	count      int
 	firstSeen  time.Time
-	lastSeen   time.Time
 	bannedTill time.Time
 }
 
@@ -44,6 +45,9 @@ func NewRateLimiter(maxFailures int, window, banDuration time.Duration) *RateLim
 // NewRateLimiterWithCap is NewRateLimiter with an explicit record cap. A
 // maxEntries <= 0 is treated as DefaultMaxEntries.
 func NewRateLimiterWithCap(maxFailures int, window, banDuration time.Duration, maxEntries int) *RateLimiter {
+	if maxFailures < 1 {
+		maxFailures = 1
+	}
 	if maxEntries <= 0 {
 		maxEntries = DefaultMaxEntries
 	}
@@ -61,7 +65,9 @@ func NewRateLimiterWithCap(maxFailures int, window, banDuration time.Duration, m
 
 // Close stops the background cleanup goroutine and releases resources.
 func (rl *RateLimiter) Close() {
-	close(rl.stopChan)
+	rl.closeOnce.Do(func() {
+		close(rl.stopChan)
+	})
 }
 
 // IsBanned reports whether the given remote address is currently banned.
@@ -99,13 +105,25 @@ func (rl *RateLimiter) RecordFailure(addr net.Addr) {
 		// are at the cap. Updating an existing key never grows the map, so
 		// eviction only gates genuine inserts.
 		if !ok && len(rl.failures) >= rl.maxEntries {
-			rl.evictOldestLocked(now)
+			// Avoid repeated O(N) full-map scans when every slot is an
+			// active ban: cool down after a zero-eviction pass and enforce
+			// the hard cap strictly instead of growing unbounded.
+			if now.Sub(rl.lastEvictFail) < time.Second {
+				return
+			}
+			rl.evictBatchLocked(now)
+			if len(rl.failures) >= rl.maxEntries {
+				rl.lastEvictFail = now
+				return
+			}
 		}
-		rl.failures[ip] = &failureRecord{count: 1, firstSeen: now, lastSeen: now}
+		nr := &failureRecord{count: 1, firstSeen: now}
+		if nr.count >= rl.maxFailures {
+			nr.bannedTill = now.Add(rl.banDuration)
+		}
+		rl.failures[ip] = nr
 		return
 	}
-
-	rec.lastSeen = now
 
 	// Already banned: do nothing, let the ban expire naturally
 	if now.Before(rec.bannedTill) {
@@ -118,23 +136,15 @@ func (rl *RateLimiter) RecordFailure(addr net.Addr) {
 	}
 }
 
-// evictOldestLocked makes room under the cap. Callers must hold rl.mu.
+// evictBatchLocked makes room under the cap. Callers must hold rl.mu.
 //
-// The previous implementation scanned the WHOLE map to delete a single
-// least-recently-seen entry on every insert once the cap was reached. Under
-// exactly the attack the cap exists for (a spray of fresh source IPs), each
-// failure did a 100k-entry scan while holding the global mutex that every
-// new connection's IsBanned() also needs — an O(n) CPU amplification that
-// stalled the accept path.
-//
-// Now one pass reclaims a batch (1/64 of the cap): expired records first,
+// One pass reclaims a batch (1/64 of the cap): expired records first,
 // then arbitrary non-banned ones (Go map iteration order is randomised, so
-// this is random eviction). The scan cost is amortised over the batch,
-// giving O(64) work per insert.
+// this is random eviction). The scan cost is amortised over the batch.
 //
 // Banned records are deliberately exempt: evicting them would let an
 // attacker flush an active ban by spamming fresh source IPs.
-func (rl *RateLimiter) evictOldestLocked(now time.Time) {
+func (rl *RateLimiter) evictBatchLocked(now time.Time) {
 	batch := rl.maxEntries / 64
 	if batch < 1 {
 		batch = 1

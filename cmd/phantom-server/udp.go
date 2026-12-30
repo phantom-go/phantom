@@ -12,10 +12,13 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/phantom-go/phantom/internal/metrics"
@@ -165,6 +168,15 @@ func handleUDPRelay(stream net.Conn, stats *metrics.UserStats, codec udpCodec) {
 	}
 
 	targets := newUDPTargets(maxUDPTargetsPerStream)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Track activity in both directions so receive-only UDP streams are not
+	// torn down while replies are still arriving.
+	start := time.Now()
+	var lastActivity atomic.Int64
+	markActive := func() { lastActivity.Store(int64(time.Since(start))) }
+	markActive()
 
 	// Inbound: target -> client.
 	inboundDone := make(chan struct{})
@@ -183,7 +195,9 @@ func handleUDPRelay(stream net.Conn, stats *metrics.UserStats, codec udpCodec) {
 			if !ok || n > protocol.MaxUDPPayloadLength {
 				continue // unsolicited or oversized: drop
 			}
+			markActive()
 			if err := codec.write(stream, name, buf[:n]); err != nil {
+				cancel()
 				stream.Close()
 				return
 			}
@@ -191,6 +205,7 @@ func handleUDPRelay(stream net.Conn, stats *metrics.UserStats, codec udpCodec) {
 		}
 	}()
 	defer func() {
+		cancel()
 		sock.Close()
 		stream.SetWriteDeadline(time.Now()) // unblock a pending write
 		<-inboundDone
@@ -203,14 +218,19 @@ func handleUDPRelay(stream net.Conn, stats *metrics.UserStats, codec udpCodec) {
 		stream.SetReadDeadline(time.Now().Add(relay.DefaultIdleTimeout))
 		addr, payload, err := codec.read(br, payloadBuf)
 		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && time.Since(start)-time.Duration(lastActivity.Load()) < relay.DefaultIdleTimeout {
+				continue
+			}
 			return
 		}
+		markActive()
 		key := addr.String()
 		now := time.Now()
 
 		dst, ok := targets.lookup(key, now)
 		if !ok {
-			dst, err = safeResolveUDP(key, allowPrivateTargets)
+			dst, err = safeResolveUDPContext(ctx, key, allowPrivateTargets)
 			if err != nil {
 				log.Debug("blocked or unresolvable udp target", "err", err)
 				continue

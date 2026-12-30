@@ -43,6 +43,8 @@ func (r *recConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
+func (r *recConn) SetWriteDeadline(time.Time) error { return nil }
+
 func (r *recConn) Close() error { r.once.Do(func() { close(r.closed) }); return nil }
 
 func (r *recConn) snapshot() [][]byte {

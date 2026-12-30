@@ -27,15 +27,23 @@ import (
 // stdlib loopback / private / link-local / multicast / unspecified checks.
 var blockedPrefixes = func() []netip.Prefix {
 	ps := []string{
-		"0.0.0.0/8",     // "this network"; 0.x can reach local services on Linux
-		"100.64.0.0/10", // CGNAT — also Alibaba Cloud metadata (100.100.100.200) & Tailscale
-		"192.0.0.0/24",  // IETF protocol assignments
-		"198.18.0.0/15", // benchmarking; used for internal fabrics
-		"240.0.0.0/4",   // reserved, incl. 255.255.255.255 broadcast
-		"100::/64",      // IPv6 discard
-		"2001::/32",     // Teredo (tunnels to arbitrary IPv4)
-		"2001:db8::/32", // documentation
-		"fec0::/10",     // deprecated site-local
+		"0.0.0.0/8",       // "this network"; 0.x can reach local services on Linux
+		"100.64.0.0/10",   // CGNAT — also Alibaba Cloud metadata (100.100.100.200) & Tailscale
+		"192.0.0.0/24",    // IETF protocol assignments
+		"192.0.2.0/24",    // RFC 5737 TEST-NET-1
+		"192.88.99.0/24",  // RFC 3068/7526 6to4 relay anycast
+		"198.18.0.0/15",   // benchmarking; used for internal fabrics
+		"198.51.100.0/24", // RFC 5737 TEST-NET-2
+		"203.0.113.0/24",  // RFC 5737 TEST-NET-3
+		"240.0.0.0/4",     // reserved, incl. 255.255.255.255 broadcast
+		"::/96",           // RFC 4291 deprecated IPv4-compatible IPv6
+		"::ffff:0:0:0/96", // RFC 2765 SIIT IPv4-translated
+		"100::/64",        // IPv6 discard
+		"2001::/23",       // RFC 2928 IETF protocol assignments (incl. Teredo 2001::/32 & benchmarking 2001:2::/48)
+		"2001:db8::/32",   // documentation
+		"3fff::/20",       // RFC 9637 IPv6 documentation
+		"5f00::/16",       // RFC 9602 SRv6 internal SIDs
+		"fec0::/10",       // deprecated site-local
 	}
 	out := make([]netip.Prefix, 0, len(ps))
 	for _, p := range ps {
@@ -57,10 +65,10 @@ var (
 // (NAT64, 6to4) whose embedded IPv4 is any of the above, which previously let
 // "64:ff9b::7f00:1" reach 127.0.0.1 through a NAT64 gateway.
 func isDisallowedAddr(ip netip.Addr) bool {
-	if !ip.IsValid() {
+	if !ip.IsValid() || ip.Zone() != "" {
 		return true
 	}
-	ip = ip.Unmap()
+	ip = ip.Unmap().WithZone("")
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
 		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() ||
 		ip.IsPrivate() {
@@ -193,6 +201,9 @@ func dialHappyEyeballs(ctx context.Context, d *net.Dialer, addrs []netip.Addr, p
 	if len(primary) == 0 {
 		primary, fallback = v4, nil
 	}
+	if len(primary) == 0 {
+		return nil, errors.New("no dialable addresses")
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -297,7 +308,11 @@ func resolveAllowedIP(ctx context.Context, target string, allowPrivate bool) (st
 // safeResolveUDP resolves+verifies target under the SSRF guard and returns the
 // pinned address to send to.
 func safeResolveUDP(target string, allowPrivate bool) (netip.AddrPort, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	return safeResolveUDPContext(context.Background(), target, allowPrivate)
+}
+
+func safeResolveUDPContext(parent context.Context, target string, allowPrivate bool) (netip.AddrPort, error) {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 
 	ipPort, err := resolveAllowedIP(ctx, target, allowPrivate)

@@ -30,6 +30,30 @@ SERVICE_FILE_QUIC="/etc/systemd/system/phantom-server-quic.service"
 # and uninstall so it cannot linger and double-bind port 443/tcp.
 SERVICE_FILE_LEGACY="/etc/systemd/system/phantom-server.service"
 
+validate_version() {
+    local v="$1"
+    [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+}
+
+validate_domain() {
+    local d="$1"
+    [ "${#d}" -le 253 ] || return 1
+    [[ "$d" != *".."* ]] || return 1
+    [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
+}
+
+detect_public_ip() {
+    local ip
+    for url in https://api.ipify.org https://ifconfig.me; do
+        ip=$(curl -fsSL --proto '=https' --tlsv1.2 --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]') || continue
+        if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$ip" =~ ^[0-9a-fA-F:]+$ && "$ip" == *:* ]]; then
+            printf '%s' "$ip"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # ============================================================
 # 0. Fetch latest version
 #
@@ -40,12 +64,13 @@ SERVICE_FILE_LEGACY="/etc/systemd/system/phantom-server.service"
 # ============================================================
 fetch_version() {
     if [ -n "$PHANTOM_VERSION" ]; then
+        validate_version "$PHANTOM_VERSION" || error "Invalid PHANTOM_VERSION format: $PHANTOM_VERSION"
         info "Using specified version: $PHANTOM_VERSION"
         return
     fi
     info "Fetching latest Phantom version..."
-    PHANTOM_VERSION=$(curl -sI --max-time 10 https://github.com/phantom-go/phantom/releases/latest | grep -i location | grep -oP 'tag/\K[^"[:space:]]+' | head -1 | tr -d '\r')
-    if [ -z "$PHANTOM_VERSION" ]; then
+    PHANTOM_VERSION=$(curl -fsSI --proto '=https' --tlsv1.2 --max-time 10 https://github.com/phantom-go/phantom/releases/latest 2>/dev/null | grep -i '^location:' | grep -oP 'tag/\K[^"[:space:]]+' | head -1 | tr -d '\r' || true)
+    if [ -z "$PHANTOM_VERSION" ] || ! validate_version "$PHANTOM_VERSION"; then
         warn "Could not fetch latest version (network issue or GitHub unreachable)."
         warn "Install action will be unavailable; management actions still work on the local config."
         PHANTOM_VERSION="unknown"
@@ -85,11 +110,14 @@ detect_os() {
 # 3. Detect SSH port
 # ============================================================
 detect_ssh_port() {
-    SSH_PORT=$(echo "$SSH_CONNECTION" | awk '{print $4}')
-    if [ -z "$SSH_PORT" ]; then
-        SSH_PORT=$(ss -tnlp | grep sshd | awk '{print $4}' | cut -d: -f2 | head -1)
+    SSH_PORT=$(echo "${SSH_CONNECTION:-}" | awk '{print $4}')
+    if [ -z "$SSH_PORT" ] && command -v sshd &>/dev/null; then
+        SSH_PORT=$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}')
     fi
     if [ -z "$SSH_PORT" ]; then
+        SSH_PORT=$(ss -tnlp 2>/dev/null | awk '/sshd|ssh\.socket/ {print $4}' | awk -F: '{print $NF}' | grep -E '^[0-9]+$' | head -1 || true)
+    fi
+    if ! [[ "${SSH_PORT:-}" =~ ^[0-9]+$ ]] || [ "$SSH_PORT" -lt 1 ] || [ "$SSH_PORT" -gt 65535 ]; then
         SSH_PORT=22
     fi
     warn "Detected SSH port: $SSH_PORT — this port will be kept open in firewall."
@@ -103,13 +131,14 @@ ask_domain() {
     prompt "Do you have a domain name pointing to this server? (recommended for best security)"
     read -rp "Domain name (leave empty to use IP only): " DOMAIN
 
+    SERVER_IP=$(detect_public_ip) || error "Could not determine server public IP address."
     if [ -n "$DOMAIN" ]; then
+        validate_domain "$DOMAIN" || error "Invalid domain name: $DOMAIN"
         info "Checking DNS for $DOMAIN..."
-        SERVER_IP=$(curl -s https://api.ipify.org || curl -s https://ifconfig.me)
-        DOMAIN_IP=$(dig +short "$DOMAIN" | tail -1)
+        DOMAIN_IP=$(dig +short "$DOMAIN" A | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | tail -1 || true)
 
-        if [ "$SERVER_IP" != "$DOMAIN_IP" ]; then
-            warn "DNS mismatch: $DOMAIN resolves to $DOMAIN_IP, but this server IP is $SERVER_IP"
+        if [ -z "$DOMAIN_IP" ] || [ "$SERVER_IP" != "$DOMAIN_IP" ]; then
+            warn "DNS mismatch: $DOMAIN resolves to ${DOMAIN_IP:-<none>}, but this server IP is $SERVER_IP"
             warn "Please update your DNS A record to $SERVER_IP and re-run this installer."
             error "DNS check failed."
         fi
@@ -118,7 +147,6 @@ ask_domain() {
     else
         warn "No domain provided. Will use self-signed certificate (lower security)."
         USE_DOMAIN=false
-        SERVER_IP=$(curl -s https://api.ipify.org || curl -s https://ifconfig.me)
     fi
 }
 
@@ -129,18 +157,12 @@ install_deps() {
     info "Installing dependencies..."
     if [ "$OS" = "debian" ]; then
         apt-get update -qq
-        apt-get install -y -qq nginx ufw curl dnsutils openssl qrencode uuid-runtime
-        if [ "$USE_DOMAIN" = true ]; then
-            apt-get install -y -qq certbot
-        fi
+        apt-get install -y -qq nginx ufw curl dnsutils openssl python3 qrencode uuid-runtime
     else
         if ! rpm -q epel-release >/dev/null 2>&1; then
             yum install -y -q epel-release || true
         fi
-        yum install -y -q nginx curl bind-utils openssl qrencode util-linux
-        if [ "$USE_DOMAIN" = true ]; then
-            yum install -y -q certbot
-        fi
+        yum install -y -q nginx curl bind-utils openssl python3 qrencode util-linux
         if ! command -v ufw &>/dev/null; then
             warn "UFW is not natively available on RedHat. Firewall configuration will be skipped on this OS."
             warn "Consider configuring firewalld manually to allow ports 80, 443/tcp, and 443/udp."
@@ -149,10 +171,22 @@ install_deps() {
     info "Dependencies installed."
 }
 
+install_certbot() {
+    if [ "$USE_DOMAIN" != true ]; then
+        return
+    fi
+    if [ "$OS" = "debian" ]; then
+        apt-get install -y -qq certbot
+    else
+        yum install -y -q certbot
+    fi
+}
+
 # ============================================================
 # 6. Download phantom-server
 # ============================================================
 download_phantom() {
+    validate_version "$PHANTOM_VERSION" || error "Invalid PHANTOM_VERSION: $PHANTOM_VERSION"
     info "Downloading phantom-server $PHANTOM_VERSION..."
     ARCH=$(uname -m)
     case $ARCH in
@@ -165,25 +199,31 @@ download_phantom() {
     local archive="phantom-${PHANTOM_VERSION}-linux-${ARCH}.tar.gz"
     URL="${base}/${archive}"
 
-    # Private, unpredictable work dir. The previous fixed /tmp/phantom.tar.gz
-    # and /tmp/phantom-server paths let any local user pre-plant a file or
-    # symlink there and have root install it as the server binary.
+    # Private, unpredictable work dir. Cleaned on both normal return and exit.
     local work
     work=$(mktemp -d) || error "mktemp failed"
-    trap 'rm -rf "$work"; trap - RETURN' RETURN
+    trap 'rm -rf "$work"' EXIT RETURN
 
     if ! curl -fsSL --proto '=https' --tlsv1.2 "$URL" -o "$work/$archive"; then
         error "Failed to download binary from GitHub ($URL). Check the version tag and network connection."
     fi
 
-    # Verify integrity against the release's SHA256SUMS (published by CI).
-    if curl -fsSL --proto '=https' --tlsv1.2 "${base}/SHA256SUMS" -o "$work/SHA256SUMS"; then
-        if ! (cd "$work" && grep " ${archive}\$" SHA256SUMS | sha256sum -c --status -); then
-            error "Checksum verification FAILED for $archive. Aborting."
+    # Fail closed on missing or mismatched SHA256SUMS.
+    if ! curl -fsSL --proto '=https' --tlsv1.2 "${base}/SHA256SUMS" -o "$work/SHA256SUMS"; then
+        error "Failed to download SHA256SUMS for $PHANTOM_VERSION; refusing to install unverified binary."
+    fi
+    local expected_line
+    expected_line=$(tr -d '\r' < "$work/SHA256SUMS" | awk -v f="$archive" '$2 == f { print $1 "  " $2; exit }')
+    if [ -z "$expected_line" ] || ! (cd "$work" && printf '%s\n' "$expected_line" | sha256sum -c --status -); then
+        error "Checksum verification FAILED for $archive. Aborting."
+    fi
+    info "Checksum verified."
+    if command -v gh &>/dev/null; then
+        if gh attestation verify "$work/$archive" -R phantom-go/phantom >/dev/null 2>&1; then
+            info "Sigstore build provenance verified."
+        else
+            warn "Sigstore attestation verification failed or unavailable; proceeding on SHA256SUMS."
         fi
-        info "Checksum verified."
-    else
-        warn "Release has no SHA256SUMS (older release); integrity not verified."
     fi
 
     if ! tar -xzf "$work/$archive" -C "$work" --no-same-owner phantom-server; then
@@ -191,6 +231,8 @@ download_phantom() {
     fi
 
     install -m 0755 -o root -g root "$work/phantom-server" "$PHANTOM_DIR/phantom-server"
+    rm -rf "$work"
+    trap - EXIT RETURN
     info "phantom-server installed to $PHANTOM_DIR/phantom-server"
 }
 
@@ -331,8 +373,7 @@ configure_firewall() {
         return
     fi
 
-    info "Configuring UFW firewall..."
-    ufw --force reset > /dev/null 2>&1
+    info "Configuring UFW firewall (preserving existing rules)..."
     ufw default deny incoming > /dev/null
     ufw default allow outgoing > /dev/null
     ufw allow "$SSH_PORT/tcp" comment "SSH" > /dev/null
@@ -341,13 +382,9 @@ configure_firewall() {
     ufw allow 443/udp comment "QUIC (HTTP/3)" > /dev/null
 
     echo ""
-    warn "About to enable UFW firewall."
-    warn "SSH port $SSH_PORT will remain open."
-    prompt "Please open a NEW terminal and verify you can still SSH in, then press Enter to continue."
-    read -r
-
+    warn "Enabling UFW firewall now (SSH port $SSH_PORT allowed)."
     ufw --force enable > /dev/null
-    info "Firewall enabled."
+    info "Firewall enabled. Please verify SSH access in a new terminal before closing this session."
 }
 
 # ============================================================
@@ -422,23 +459,28 @@ configure_sysctl() {
 install_cert_hook() {
     local domain="$1"
     [ -n "$domain" ] || return 0
+    validate_domain "$domain" || error "Refusing to install cert hook for invalid domain: $domain"
     [ -d /etc/letsencrypt ] || return 0
     mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-    cat > /etc/letsencrypt/renewal-hooks/deploy/phantom-reload.sh <<HOOK
-#!/bin/sh
-set -e
-LIVE="/etc/letsencrypt/live/$domain"
-if [ -n "\${RENEWED_LINEAGE:-}" ] && [ "\$RENEWED_LINEAGE" != "\$LIVE" ]; then
+    local hook=/etc/letsencrypt/renewal-hooks/deploy/phantom-reload.sh
+    {
+        printf '#!/bin/sh\nset -e\n'
+        printf "LIVE='/etc/letsencrypt/live/%s'\n" "$domain"
+        printf "PHANTOM_USER='%s'\n" "$PHANTOM_USER"
+        printf "TLS_DIR='%s'\n" "$TLS_DIR"
+        cat <<'HOOK'
+if [ -n "${RENEWED_LINEAGE:-}" ] && [ "$RENEWED_LINEAGE" != "$LIVE" ]; then
     exit 0
 fi
-install -d -m 750 -o root -g $PHANTOM_USER $TLS_DIR
-install -m 640 -o root -g $PHANTOM_USER "\$LIVE/fullchain.pem" $TLS_DIR/cert.pem
-install -m 640 -o root -g $PHANTOM_USER "\$LIVE/privkey.pem" $TLS_DIR/key.pem
+install -d -m 750 -o root -g "$PHANTOM_USER" "$TLS_DIR"
+install -m 640 -o root -g "$PHANTOM_USER" "$LIVE/fullchain.pem" "$TLS_DIR/cert.pem"
+install -m 640 -o root -g "$PHANTOM_USER" "$LIVE/privkey.pem" "$TLS_DIR/key.pem"
 systemctl reload phantom-server-tcp phantom-server-quic 2>/dev/null || true
 HOOK
-    chmod 755 /etc/letsencrypt/renewal-hooks/deploy/phantom-reload.sh
+    } > "$hook"
+    chmod 755 "$hook"
     # Run once now so the copy exists before the service starts.
-    /etc/letsencrypt/renewal-hooks/deploy/phantom-reload.sh
+    "$hook"
 }
 
 # ============================================================
@@ -467,11 +509,12 @@ ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=5s
 LimitNOFILE=1048576
+TasksMax=8192
 
 # --- Sandboxing (unknown keys are ignored by older systemd) ---
 # Unprivileged user; the only capability is binding to :443.
-User=phantom
-Group=phantom
+User=$PHANTOM_USER
+Group=$PHANTOM_USER
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
@@ -479,6 +522,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+PrivateIPC=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -516,11 +560,12 @@ ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=5s
 LimitNOFILE=1048576
+TasksMax=8192
 
 # --- Sandboxing (unknown keys are ignored by older systemd) ---
 # Unprivileged user; the only capability is binding to :443.
-User=phantom
-Group=phantom
+User=$PHANTOM_USER
+Group=$PHANTOM_USER
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
@@ -528,6 +573,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+PrivateIPC=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -700,33 +746,46 @@ load_passwords() {
     if [ ! -f "$CONFIG_DIR/config.json" ]; then
         return
     fi
-    while IFS= read -r p; do
+    command -v python3 &>/dev/null || error "python3 is required to manage users."
+    python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$CONFIG_DIR/config.json" \
+        || error "Failed to parse $CONFIG_DIR/config.json"
+    while IFS= read -r -d '' p; do
         [ -n "$p" ] && PASSWORDS_ARR+=("$p")
-    done < <(python3 -c "
+    done < <(python3 -c '
 import json, sys
-try:
-    with open('$CONFIG_DIR/config.json') as f:
-        cfg = json.load(f)
-    for p in cfg.get('server', {}).get('passwords', []):
-        print(p)
-except Exception as e:
-    sys.exit(0)
-")
+with open(sys.argv[1]) as f:
+    cfg = json.load(f)
+for p in cfg.get("server", {}).get("passwords", []):
+    sys.stdout.buffer.write(p.encode("utf-8") + b"\0")
+' "$CONFIG_DIR/config.json")
 }
 
-# Write the PASSWORDS_ARR back into config.json, preserving all other fields.
-# Uses python3 for safe JSON manipulation rather than sed surgery.
+# Write the PASSWORDS_ARR back into config.json atomically, passing passwords
+# over stdin (never argv / /proc/<pid>/cmdline). Note: python3 -c must be used
+# here rather than a heredoc so FD 0 stays attached to the printf pipe.
 save_passwords() {
-    python3 - "$CONFIG_DIR/config.json" "${PASSWORDS_ARR[@]}" <<'PYEOF'
-import json, sys
+    command -v python3 &>/dev/null || error "python3 is required to manage users."
+    printf '%s\0' "${PASSWORDS_ARR[@]}" | python3 -c '
+import json, os, sys, tempfile
 path = sys.argv[1]
-passwords = sys.argv[2:]
+raw = sys.stdin.buffer.read().split(b"\0")
+passwords = [p.decode("utf-8") for p in raw if p]
 with open(path) as f:
     cfg = json.load(f)
-cfg.setdefault('server', {})['passwords'] = passwords
-with open(path, 'w') as f:
-    json.dump(cfg, f, indent=2)
-PYEOF
+cfg.setdefault("server", {})["passwords"] = passwords
+dir_name = os.path.dirname(path) or "."
+fd, tmp = tempfile.mkstemp(dir=dir_name, prefix=".config.json.")
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except Exception:
+    os.unlink(tmp)
+    raise
+' "$CONFIG_DIR/config.json"
     fix_permissions
 }
 
@@ -736,9 +795,7 @@ reload_service() {
     local any=0
     for unit in phantom-server-tcp phantom-server-quic; do
         if systemctl is-active --quiet "$unit" 2>/dev/null; then
-            # SIGHUP triggers phantom-server's in-process config reload
-            # (re-reads passwords) without dropping live connections.
-            systemctl kill -s HUP "$unit" 2>/dev/null || true
+            systemctl reload "$unit" 2>/dev/null || systemctl kill -s HUP "$unit" 2>/dev/null || true
             any=1
         fi
     done
@@ -951,6 +1008,7 @@ remove_user() {
 # Uninstall
 # ============================================================
 uninstall() {
+    check_root
     warn "This will remove Phantom and all its configuration:"
     warn "  - /usr/local/bin/phantom-server"
     warn "  - $SERVICE_FILE_TCP"
@@ -988,11 +1046,12 @@ migrate_config() {
     le_domain=$(grep -oP '"cert_file"\s*:\s*"/etc/letsencrypt/live/\K[^/"]+' "$CONFIG_DIR/config.json" 2>/dev/null || true)
     install -d -m 750 -o root -g "$PHANTOM_USER" "$TLS_DIR"
     if [ -n "$le_domain" ]; then
+        validate_domain "$le_domain" || error "Invalid Let's Encrypt domain in config.json: $le_domain"
         install_cert_hook "$le_domain"
         echo "$le_domain" > "$DOMAIN_FILE"
     fi
     python3 - "$CONFIG_DIR/config.json" "$TLS_DIR" "${le_domain:-}" "$(random_ws_path)" <<'PYEOF'
-import json, sys
+import json, os, sys, tempfile
 path, tls_dir, le_domain, ws_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with open(path) as f:
     cfg = json.load(f)
@@ -1011,8 +1070,18 @@ if not srv.get("ws_path") and srv.get("transport") != "ws":
 dot, name = srv.pop("dns_over_tls", None), srv.pop("dns_tls_name", "")
 if dot and set(dot) != {"9.9.9.9", "149.112.112.112"}:
     srv["encrypted_dns"] = [s + "#" + name for s in dot]
-with open(path, "w") as f:
-    json.dump(cfg, f, indent=2)
+dir_name = os.path.dirname(path) or '.'
+fd, tmp = tempfile.mkstemp(dir=dir_name, prefix='.config.json.')
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except Exception:
+    os.unlink(tmp)
+    raise
 PYEOF
 }
 
@@ -1026,11 +1095,9 @@ upgrade() {
     local current
     current=$("$PHANTOM_DIR/phantom-server" --version 2>/dev/null | awk '{print $2}')
     info "Upgrading phantom-server ${current:-unknown} -> $PHANTOM_VERSION (users, passwords and certificates are kept)"
-    cp -p "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.bak"
+    install -m 600 -o root -g root "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.bak"
     download_phantom
     ensure_user
-    USE_DOMAIN=false   # never re-run certbot during an upgrade
-    configure_nginx
     migrate_config
     fix_permissions
     configure_sysctl
@@ -1101,8 +1168,9 @@ main() {
     fi
     detect_os
     detect_ssh_port
-    ask_domain
     install_deps
+    ask_domain
+    install_certbot
     download_phantom
     ensure_user
     configure_nginx

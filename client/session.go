@@ -21,6 +21,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -41,14 +42,14 @@ const (
 )
 
 // connect establishes one session with the server. The pool calls it.
-func (c *Client) connect(life context.Context) (session, error) {
+func (c *Client) connect(ctx, life context.Context) (session, error) {
 	if c.refusedRecently() {
 		return nil, ErrRefused
 	}
 	if c.cfg.Transport == "quic" {
-		return c.connectQUIC(life)
+		return c.connectQUIC(ctx, life)
 	}
-	return c.connectSmux(life)
+	return c.connectSmux(ctx, life)
 }
 
 // dialUTLS establishes a TLS connection that imitates a browser's. alpn, when
@@ -65,7 +66,13 @@ func (c *Client) dialUTLS(ctx context.Context, alpn []string) (net.Conn, error) 
 	for i := 1; ; i++ {
 		conn, err := c.dialUTLSOnce(ctx, alpn)
 		var ne net.Error
-		if err == nil || i == attempts || errors.Is(err, ErrPinMismatch) || errors.As(err, &ne) || ctx.Err() != nil {
+		var certInvalid x509.CertificateInvalidError
+		var unknownAuth x509.UnknownAuthorityError
+		var hostErr x509.HostnameError
+		var sysRoots x509.SystemRootsError
+		if err == nil || i == attempts || errors.Is(err, ErrPinMismatch) || errors.As(err, &ne) ||
+			errors.As(err, &certInvalid) || errors.As(err, &unknownAuth) ||
+			errors.As(err, &hostErr) || errors.As(err, &sysRoots) || ctx.Err() != nil {
 			return conn, err
 		}
 	}
@@ -79,7 +86,7 @@ var fingerprints = map[string]utls.ClientHelloID{
 }
 
 func (c *Client) dialUTLSOnce(ctx context.Context, alpn []string) (net.Conn, error) {
-	tcpConn, err := (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "tcp", c.cfg.Server)
+	tcpConn, err := c.dialTCP(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -154,13 +161,130 @@ type smuxSession struct {
 	sess *smux.Session
 	// underlying transport conn, closed alongside the session.
 	conn    net.Conn
-	frames  io.Writer // where sess writes its frames
+	remote  net.Addr
+	pulse   *transport.PulseConn // what sess reads from and writes its frames to
 	streams atomic.Int64
-	// dead is set as soon as the connection fails. smux itself only closes a
-	// session whose connection has ended when the next keep-alive timeout
-	// expires; until then, for up to a minute after the server restarted, it
-	// looked healthy and every request failed.
+	// dead is set as soon as the connection fails, or the server gives no sign of
+	// life. smux itself does not close a session whose connection has ended.
 	dead atomic.Bool
+
+	patience
+	// asked is one more than the number of reads when the server was last asked
+	// for a sign of life. While nothing has been read since, it owes one.
+	asked   atomic.Uint64
+	probing atomic.Bool // someone who waits to open a stream is asking just now
+}
+
+// patience says what silence of the server means.
+type patience struct {
+	// quiet is how long it may have been silent for something to be sent to it
+	// without asking for a sign of life.
+	quiet time.Duration
+	// answer is how long it may take to give one. A long queue of uploads can be
+	// ahead of the question.
+	answer time.Duration
+	// doubt is how long it may have been silent for a new stream not to wait for a
+	// sign of life, and wait how long that waits before a new connection is tried:
+	// that is what a phone needs that has just been woken up.
+	doubt, wait time.Duration
+}
+
+var usualPatience = patience{10 * time.Second, 20 * time.Second, 30 * time.Second, 1500 * time.Millisecond}
+
+// errSilent means that a session may have died unnoticed.
+var errSilent = errors.New("the server has not answered")
+
+// frameConn is where an smux session writes its frames. With something sent after
+// a long silence goes the question whether the server is still there: only then
+// does it matter, and the radio is on anyway.
+type frameConn struct {
+	*transport.PulseConn
+	s *smuxSession
+}
+
+func (c frameConn) Write(b []byte) (int, error) {
+	n, err := c.PulseConn.Write(b)
+	if err == nil && c.Silence() >= c.s.quiet {
+		c.s.ask()
+	}
+	return n, err
+}
+
+// ask asks the server for a sign of life, unless it already owes one, and ends the
+// session if there is none. Whatever comes from it is one.
+func (s *smuxSession) ask() (asked bool) {
+	before, _ := s.pulse.Reads()
+	last := s.asked.Load()
+	if last == before+1 || !s.asked.CompareAndSwap(last, before+1) {
+		return false
+	}
+	// A connection that takes nothing holds up the question too, for as long as TCP
+	// keeps trying. So the time runs from now on, and anew once the question has left.
+	judge := time.AfterFunc(s.answer, func() { s.judge(before) })
+	_ = s.pulse.Ask() // a connection that fails ends by itself
+	judge.Reset(s.answer)
+	return true
+}
+
+func (s *smuxSession) judge(before uint64) {
+	switch reads, reading := s.pulse.Reads(); {
+	case reads != before, s.sess.IsClosed():
+	case !reading: // the buffer is full, so that the answer cannot be read
+		time.AfterFunc(s.answer, func() { s.judge(before) })
+	default:
+		s.dead.Store(true)
+		s.Close()
+	}
+}
+
+// keepAlive has the server give a sign of life whenever it has been silent for
+// every, so that nothing on the way forgets the connection.
+func (s *smuxSession) keepAlive(every time.Duration) {
+	for wait := every; ; {
+		select {
+		case <-time.After(wait):
+		case <-s.sess.CloseChan():
+			return
+		}
+		if wait = every - s.pulse.Silence(); wait <= 0 {
+			s.ask()
+			wait = every
+		}
+	}
+}
+
+// answers reports whether the server is there: at once if it has been heard
+// lately, and otherwise once it has answered.
+func (s *smuxSession) answers(ctx context.Context) bool {
+	if s.pulse.Silence() < s.doubt {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.wait)
+	defer cancel()
+	news := s.pulse.News()
+	// Re-check after registering News() to close the check-then-register race
+	// when a concurrent probe's reply lands between Silence() and News().
+	if s.pulse.Silence() < s.doubt {
+		return true
+	}
+	// Where an upload is stuck the question is too, and whoever asks must not wait
+	// for that. One is enough for all.
+	if s.probing.CompareAndSwap(false, true) {
+		go func() {
+			defer s.probing.Store(false)
+			if !s.ask() {
+				_ = s.pulse.Ask() // the device may have slept since it was asked
+			}
+		}()
+	}
+	select {
+	case <-news:
+		return true
+	case <-s.sess.CloseChan():
+		return false
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (s *smuxSession) Reserve(bool) bool {
@@ -171,6 +295,13 @@ func (s *smuxSession) Reserve(bool) bool {
 // OpenStream leaves smux behind when ctx ends: it waits up to 30 s for a
 // connection that takes nothing, and cannot be interrupted.
 func (s *smuxSession) OpenStream(ctx context.Context) (stream, error) {
+	if !s.answers(ctx) {
+		s.streams.Add(-1)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errSilent
+	}
 	type result struct {
 		st  stream
 		err error
@@ -184,7 +315,7 @@ func (s *smuxSession) OpenStream(ctx context.Context) (stream, error) {
 			opened <- result{err: err}
 			return
 		}
-		opened <- result{st: newCountedSmuxStream(transport.NewMuxStream(st, s.frames), s)}
+		opened <- result{st: newCountedSmuxStream(transport.NewMuxStream(st, s.pulse), s)}
 	}()
 	select {
 	case r := <-opened:
@@ -199,9 +330,10 @@ func (s *smuxSession) OpenStream(ctx context.Context) (stream, error) {
 	}
 }
 
-func (s *smuxSession) Healthy() bool   { return !s.dead.Load() && !s.sess.IsClosed() }
-func (s *smuxSession) NumStreams() int { return int(s.streams.Load()) }
-func (s *smuxSession) Full() bool      { return false }
+func (s *smuxSession) Remote() net.Addr { return s.remote }
+func (s *smuxSession) Healthy() bool    { return !s.dead.Load() && !s.sess.IsClosed() }
+func (s *smuxSession) NumStreams() int  { return int(s.streams.Load()) }
+func (s *smuxSession) Full() bool       { return false }
 
 func (s *smuxSession) Close() error {
 	s.sess.Close()
@@ -326,20 +458,22 @@ func (c *countedSmuxStream) Close() error {
 	}
 }
 
-func (c *Client) connectSmux(life context.Context) (session, error) {
+func (c *Client) connectSmux(ctx, life context.Context) (session, error) {
 	// 1. TLS with a browser's fingerprint.
 	var alpn []string
 	if c.cfg.Transport == "ws" {
 		alpn = []string{"http/1.1"}
 	}
-	conn, err := c.dialUTLS(life, alpn)
+	conn, err := c.dialUTLS(ctx, alpn)
 	if err != nil {
 		return nil, err
 	}
 
+	remote := conn.RemoteAddr()
+
 	// 2. WebSocket on top, if chosen.
 	if c.cfg.Transport == "ws" {
-		ctx, cancel := context.WithTimeout(life, handshakeTimeout)
+		ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 		ws, err := transport.DialWS(ctx, conn, c.cfg.Server, c.cfg.WSPath)
 		cancel()
 		if err != nil {
@@ -352,7 +486,7 @@ func (c *Client) connectSmux(life context.Context) (session, error) {
 	// 3. Authenticate the session, then multiplex. Writes are coalesced, so the
 	//    session header, a stream's opening frames and its first data leave
 	//    together instead of as a series of small TLS records of fixed size.
-	s := &smuxSession{conn: conn}
+	s := &smuxSession{conn: conn, remote: remote}
 	frames := &headerConn{Conn: transport.NewCoalesceConn(conn), header: buildSessionHeader(c.hash)}
 	frames.onEnd = func(err error) {
 		s.dead.Store(true)
@@ -360,13 +494,23 @@ func (c *Client) connectSmux(life context.Context) (session, error) {
 			c.noteRefused(life)
 		}
 	}
-	s.frames = frames
-	s.sess, err = transport.NewMuxSession(frames, c.cfg.ReceiveBuffer)
-	if err != nil {
+	if err := s.start(frames, c.cfg.ReceiveBuffer); err != nil {
 		conn.Close()
 		return nil, err
 	}
+	if c.cfg.KeepAlive > 0 {
+		go s.keepAlive(c.cfg.KeepAlive)
+	}
 	return s, nil
+}
+
+// start begins the smux session on frames, to which its Write sends one frame per
+// call.
+func (s *smuxSession) start(frames net.Conn, buffer int) (err error) {
+	s.patience = usualPatience
+	s.pulse = transport.NewPulseConn(frames, transport.ClientMuxVersion)
+	s.sess, err = transport.NewMuxSession(frameConn{s.pulse, s}, buffer)
+	return err
 }
 
 // buildSessionHeader opens a multiplexed session (protocol 0.4): the
@@ -446,6 +590,33 @@ type quicSession struct {
 	h3      *transport.H3ClientConn
 	streams atomic.Int64
 	stalled atomic.Int64 // streams whose app has stopped reading (see h3Stream)
+	slept   sleep
+}
+
+// sleepLimit is how long the device may have been asleep at a time for a QUIC
+// connection to be used afterwards. The server gives it up after 30 s of silence
+// without a word, and the keep-alive comes every 15 s.
+const sleepLimit = 10 * time.Second
+
+// sleep notices that the device has been asleep: the wall clock goes on then, and
+// the one behind timers does not.
+type sleep struct {
+	mu   sync.Mutex
+	at   time.Time
+	over bool
+}
+
+// longer reports whether the device has at some time been asleep for longer than
+// limit between two calls.
+func (s *sleep) longer(limit time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if !s.at.IsZero() && now.Round(0).Sub(s.at.Round(0))-now.Sub(s.at) > limit {
+		s.over = true
+	}
+	s.at = now
+	return s.over
 }
 
 // maxQUICStreams is how many streams a connection gets before another one is
@@ -466,33 +637,58 @@ func (s *quicSession) OpenStream(ctx context.Context) (stream, error) {
 		s.streams.Add(-1)
 		return nil, ErrRefused
 	}
-	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	if s.slept.longer(sleepLimit) {
+		s.streams.Add(-1)
+		return nil, errSilent
+	}
+	openCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
-	st, err := s.h3.OpenStream(ctx)
+	st, err := s.h3.OpenStream(openCtx)
 	if err != nil {
 		s.streams.Add(-1)
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return nil, errSilent
+		}
 		return nil, err
 	}
 	return newH3Stream(st, s), nil
 }
 
-func (s *quicSession) Healthy() bool   { return s.conn.Context().Err() == nil }
-func (s *quicSession) NumStreams() int { return int(s.streams.Load()) }
-func (s *quicSession) Full() bool      { return s.streams.Load() >= maxQUICStreams || s.stalled.Load() > 0 }
-func (s *quicSession) Close() error    { return s.conn.CloseWithError(0, "") }
+func (s *quicSession) Remote() net.Addr { return s.conn.RemoteAddr() }
+func (s *quicSession) Healthy() bool    { return s.conn.Context().Err() == nil }
+func (s *quicSession) NumStreams() int  { return int(s.streams.Load()) }
+func (s *quicSession) Full() bool       { return s.streams.Load() >= maxQUICStreams || s.stalled.Load() > 0 }
+func (s *quicSession) Close() error     { return s.conn.CloseWithError(0, "") }
 
-func (c *Client) connectQUIC(life context.Context) (session, error) {
+func (c *Client) connectQUIC(ctx, life context.Context) (session, error) {
 	cfg := &tls.Config{
+		ServerName:            c.host,
 		InsecureSkipVerify:    c.cfg.SkipVerify,
 		VerifyPeerCertificate: pinVerifier(c.pin),
 	}
-	// Send SNI for host names like any HTTP/3 client (IPs never carry SNI).
-	if net.ParseIP(c.host) == nil {
-		cfg.ServerName = c.host
-	}
-	qc, err := transport.DialQUIC(life, c.cfg.Server, cfg, c.cfg.ReceiveBuffer)
+	qc, err := c.dialQUIC(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return &quicSession{client: c, life: life, conn: qc, h3: transport.NewH3ClientConn(qc, c.cfg.Server, c.hash)}, nil
+	s := &quicSession{client: c, life: life, conn: qc, h3: transport.NewH3ClientConn(qc, c.cfg.Server, c.hash)}
+	s.slept.longer(sleepLimit) // from now on
+	return s, nil
+}
+
+func (c *Client) dialQUIC(ctx context.Context, cfg *tls.Config) (*quic.Conn, error) {
+	if c.cfg.Lookup == nil {
+		return transport.DialQUIC(ctx, c.cfg.Server, cfg, c.cfg.ReceiveBuffer)
+	}
+	// As with TCP, for the lookup and all addresses together.
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	addrs, port, err := c.lookup(ctx)
+	if err != nil {
+		return nil, err
+	}
+	targets := make([]string, len(addrs))
+	for i, a := range addrs {
+		targets[i] = netip.AddrPortFrom(a, port).String()
+	}
+	return transport.DialQUICAddrs(ctx, targets, cfg, c.cfg.ReceiveBuffer)
 }

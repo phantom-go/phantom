@@ -1,9 +1,11 @@
 package config
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"runtime"
@@ -166,11 +168,14 @@ type ClientConfig struct {
 
 // IdleTimeout returns the effective session idle timeout; 0 means never.
 func (c *ClientConfig) IdleTimeout() time.Duration {
+	const maxIdleSeconds = int((1<<63 - 1) / int64(time.Second))
 	switch {
 	case c.SessionIdleTimeout < 0:
 		return 0
 	case c.SessionIdleTimeout == 0:
 		return 300 * time.Second
+	case c.SessionIdleTimeout > maxIdleSeconds:
+		return time.Duration(maxIdleSeconds) * time.Second
 	default:
 		return time.Duration(c.SessionIdleTimeout) * time.Second
 	}
@@ -209,8 +214,8 @@ func validTransport(t string) bool {
 }
 
 // InsecurePermissions reports whether the config file is readable or writable
-// by group/other. The file holds plaintext passwords, so on Unix it should be
-// mode 0600 (or 0640 with a dedicated group).
+// by group or other. Client configs hold plaintext passwords and should be
+// mode 0600 on Unix.
 func InsecurePermissions(path string) bool {
 	if runtime.GOOS == "windows" {
 		return false
@@ -219,7 +224,20 @@ func InsecurePermissions(path string) bool {
 	if err != nil {
 		return false
 	}
-	return fi.Mode().Perm()&0o007 != 0
+	return fi.Mode().Perm()&0o077 != 0
+}
+
+// InsecureServerPermissions reports whether a server config file is writable
+// by group or accessible by other users (mode 0640 root:phantom is allowed).
+func InsecureServerPermissions(path string) bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return fi.Mode().Perm()&0o027 != 0
 }
 
 // LoadServer reads a server's configuration file.
@@ -250,8 +268,13 @@ func load(path string) (*Config, error) {
 
 	var cfg Config
 
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
 		return nil, err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, fmt.Errorf("unexpected trailing data after JSON object")
 	}
 
 	if err := cfg.Validate(); err != nil {

@@ -22,6 +22,9 @@ import (
 // something else at once instead of after a timeout.
 
 func (t *Tunnel) sendIPv4(from, to netip.Addr, proto tcpip.TransportProtocolNumber, size int, fill func([]byte)) {
+	if header.IPv4MinimumSize+size > t.cfg.MTU {
+		return
+	}
 	_ = t.link.send(func(b []byte) []byte {
 		at := len(b)
 		b = b[:at+header.IPv4MinimumSize+size]
@@ -43,7 +46,11 @@ func (t *Tunnel) sendIPv4(from, to netip.Addr, proto tcpip.TransportProtocolNumb
 
 // refuseUDP tells the sender of a datagram that nobody listens for it.
 func (t *Tunnel) refuseUDP(ip header.IPv4) {
-	quote := ip[:min(len(ip), int(ip.HeaderLength())+8)]
+	maxQuote := t.cfg.MTU - header.IPv4MinimumSize - header.ICMPv4MinimumSize
+	if maxQuote <= 0 {
+		return
+	}
+	quote := ip[:min(len(ip), int(ip.HeaderLength())+8, maxQuote)]
 	t.sendIPv4(addrOf(ip.DestinationAddress()), addrOf(ip.SourceAddress()), header.ICMPv4ProtocolNumber,
 		header.ICMPv4MinimumSize+len(quote), func(b []byte) {
 			icmp := header.ICMPv4(b)
@@ -59,6 +66,11 @@ func (t *Tunnel) refuseUDP(ip header.IPv4) {
 func (t *Tunnel) refuseIPv6(p []byte) {
 	ip := header.IPv6(p)
 	if !ip.IsValid(len(p)) || header.IsV6MulticastAddress(ip.DestinationAddress()) {
+		return
+	}
+	src := netip.AddrFrom16(ip.SourceAddress().As16())
+	dst := netip.AddrFrom16(ip.DestinationAddress().As16())
+	if src.IsUnspecified() || src.IsLoopback() || src.IsMulticast() || dst.IsUnspecified() || dst.IsLoopback() {
 		return
 	}
 	switch ip.TransportProtocol() {

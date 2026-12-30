@@ -53,6 +53,7 @@ const (
 // streams have not read.
 func NewMuxSession(conn net.Conn, buffer int) (*smux.Session, error) {
 	cfg := MuxConfig(ClientMuxVersion)
+	cfg.KeepAliveDisabled = true // see PulseConn
 	cfg.MaxReceiveBuffer = buffer
 	return smux.Client(conn, cfg)
 }
@@ -68,22 +69,28 @@ var ErrUnknownMuxVersion = errors.New("transport: not a supported smux version")
 // AcceptMuxSession initializes a server-side smux multiplexing session over a connection.
 // It speaks the same version as NewMuxSession so the pair always matches.
 func AcceptMuxSession(conn net.Conn) (*smux.Session, error) {
-	return smux.Server(conn, MuxConfig(ClientMuxVersion))
+	sess, _, err := AcceptMuxSessionVersion(conn, ClientMuxVersion)
+	return sess, err
 }
 
 // AcceptMuxSessionVersion starts a server-side session for the smux protocol
 // version announced by the peer's first frame byte (1 or 2). Detecting it
-// per connection keeps the server tolerant of v1 peers at no cost.
-func AcceptMuxSessionVersion(conn net.Conn, firstByte byte) (*smux.Session, error) {
+// per connection keeps the server tolerant of v1 peers at no cost. The PulseConn
+// is nil for version 1, whose peers expect smux's own keep-alive.
+func AcceptMuxSessionVersion(conn net.Conn, firstByte byte) (*smux.Session, *PulseConn, error) {
 	switch firstByte {
 	case 1: // no limit per stream, so the session's is all there is
-		return smux.Server(conn, MuxConfig(1))
+		sess, err := smux.Server(conn, MuxConfig(1))
+		return sess, nil, err
 	case 2:
 		cfg := MuxConfig(2)
+		cfg.KeepAliveDisabled = true
 		cfg.MaxReceiveBuffer = ServerReceiveBuffer
-		return smux.Server(conn, cfg)
+		p := NewPulseConn(conn, 2)
+		sess, err := smux.Server(p, cfg)
+		return sess, p, err
 	default:
-		return nil, ErrUnknownMuxVersion
+		return nil, nil, ErrUnknownMuxVersion
 	}
 }
 

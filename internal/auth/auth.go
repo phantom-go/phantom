@@ -65,6 +65,11 @@ func (a *StaticAuth) Reload(passwords []string) {
 	newHashes := hashPasswords(passwords)
 
 	a.mu.Lock()
+	old := a.hashes
 	a.hashes = newHashes
 	a.mu.Unlock()
+
+	for _, h := range old {
+		clear(h)
+	}
 }

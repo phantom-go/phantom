@@ -49,3 +49,14 @@ func (m *Metrics) Snapshot() map[string][2]uint64 {
 	}
 	return result
 }
+
+// Prune removes stats entries for hashes that keep returns false for.
+func (m *Metrics) Prune(keep func(hash string) bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for hash := range m.users {
+		if !keep(hash) {
+			delete(m.users, hash)
+		}
+	}
+}

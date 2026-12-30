@@ -125,3 +125,43 @@ func TestWSHandlerPaths(t *testing.T) {
 		srv.Close()
 	}
 }
+
+// 100 concurrent HTTP requests from a single client IP to httpFallback must
+// all reach the backend website without synthetic 503 responses.
+func TestHTTPFallback100ConcurrentNo503(t *testing.T) {
+	log = logger.NewWithLevel("error")
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(30 * time.Millisecond)
+		io.WriteString(w, "ok")
+	}))
+	defer backend.Close()
+
+	oldFB := fallbackFor("")
+	setFallbacks(backend.Listener.Addr().String())
+	defer setFallbacks(oldFB)
+
+	fb := &httpFallback{}
+	proxy := httptest.NewServer(fb)
+	defer proxy.Close()
+
+	const n = 100
+	errs := make(chan int, n)
+	cli := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: n, MaxConnsPerHost: n}}
+	for range n {
+		go func() {
+			resp, err := cli.Get(proxy.URL + "/")
+			if err != nil {
+				errs <- -1
+				return
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			errs <- resp.StatusCode
+		}()
+	}
+	for range n {
+		if code := <-errs; code != http.StatusOK {
+			t.Fatalf("fallback returned status %d, want 200", code)
+		}
+	}
+}

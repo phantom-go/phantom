@@ -111,10 +111,13 @@ func ParseLink(link string) (*ClientConfig, error) {
 		return nil, errors.New("the link's allowInsecure is not 0 or 1")
 	}
 
-	// Validate fills in defaults; the caller gets only what the link says.
+	// Validate fills in defaults (such as LegacyWSPath for ws links without path).
 	full := Config{Client: *c}
 	if err := full.Validate(); err != nil {
 		return nil, err
+	}
+	if c.Transport == "ws" && c.WSPath == "" {
+		c.WSPath = full.Client.WSPath
 	}
 	return c, nil
 }

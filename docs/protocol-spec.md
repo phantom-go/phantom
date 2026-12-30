@@ -95,11 +95,23 @@ with the first smux frame, and both sides should coalesce small writes of
 the session (see [Traffic Analysis](#traffic-analysis)). Recommended
 settings: 1 MiB per-stream window, a session buffer for the windows of many
 streams (Phantom: 64 MiB in the client, 16 MiB in the server; streams that are
-not read fill it, and then all of them stop), keep-alive every
-10 s with a 30 s timeout. The server takes the smux version from the first
-frame (`0x02`; `0x01` is accepted for trojan-go compatibility). Nothing is
-served before the Session Header has been verified: there is no
+not read fill it, and then all of them stop). The server takes the smux version
+from the first frame (`0x02`; `0x01` is accepted for trojan-go compatibility).
+Nothing is served before the Session Header has been verified: there is no
 unauthenticated session.
+
+**Keep-alive.** smux's own, with which both sides send a `NOP` frame every few
+seconds, is not used in version 2: it keeps the radio of a phone on and wakes the
+device, only to say that all is well. Instead, a side that receives a `NOP` it has
+not asked for answers with one, and only the client asks. When it does is up to
+it; an idle session that nobody asks about sends nothing at all. The Phantom
+client asks together with the first data after 10 s of silence, before it opens a
+stream after 30 s, and, unless told otherwise, after every 10 s. It gives up a
+server from which nothing at all has come 20 s after the question. The server
+closes a session that has had no stream, and from which nothing has come, for
+10 minutes. TCP's keep-alive should be off for the same reason. Peers up to
+version 3.3 send a `NOP` every 10 s and need something at least every 30 s;
+the answers are enough for them.
 
 **QUIC (`quic`).** No smux layer: QUIC already multiplexes, and the
 connection is a regular HTTP/3 connection (RFC 9114) — both sides open their

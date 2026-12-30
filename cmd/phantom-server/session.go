@@ -43,14 +43,9 @@ func handleSession(conn net.Conn, authenticator auth.Authenticator, limiter *aut
 	start := time.Now()
 	remoteAddr := conn.RemoteAddr()
 
-	if limiter.IsBanned(remoteAddr) {
-		log.Debug("banned IP attempted connection, falling back", "addr", remoteAddr)
-		doFallback(conn, remoteAddr, negotiatedALPN(conn))
-		return
-	}
-
-	// Unauthenticated phase: bounded per source AND globally. Per-source
-	// first, so a single source can never drain the global pool.
+	// Unauthenticated phase: bounded per source AND globally BEFORE TLS
+	// handshake or ban check, so a banned IP cannot bypass concurrency limits
+	// to flood handshakes or fallback dials.
 	releaseSource, ok := pendingBySource.Acquire(remoteAddr)
 	if !ok {
 		return
@@ -68,9 +63,20 @@ func handleSession(conn net.Conn, authenticator auth.Authenticator, limiter *aut
 	}
 	defer release()
 
-	// 1. TLS handshake, bounded by handshakeTimeout.
+	// 1. TLS handshake, bounded by handshakeTimeout. Abort on error instead
+	//    of dialing fallback for a broken TLS connection.
 	alpn, err := completeHandshake(conn)
 	if err != nil {
+		return
+	}
+
+	if limiter.IsBanned(remoteAddr) {
+		log.Debug("banned IP attempted connection, falling back", "addr", remoteAddr)
+		transport.ClearSecret(conn)
+		release()
+		if !transport.IsWSConn(conn) {
+			doFallback(conn, remoteAddr, alpn)
+		}
 		return
 	}
 
@@ -83,19 +89,23 @@ func handleSession(conn net.Conn, authenticator auth.Authenticator, limiter *aut
 		return
 	}
 
-	// 3. The rest of the header, bounded by handshakeTimeout from the first
-	//    byte. ParseHeader stops at the first byte that cannot belong to a
-	//    header, so anything else reaches the website without delay.
-	rconn.SetDeadline(time.Now().Add(handshakeTimeout))
+	// 3. The rest of the header, bounded tightly after the first byte arrives
+	//    (real clients emit the entire header in one write; a tighter ceiling
+	//    minimizes timing distortion on crafted lowercase-hex HTTP probes).
+	rconn.SetDeadline(time.Now().Add(min(handshakeTimeout, 1500*time.Millisecond)))
 	header, err := protocol.ParseHeader(io.MultiReader(bytes.NewReader(first[:]), rconn))
 	if err != nil || !authenticator.Verify(header.PasswordHash) {
 		if err == nil {
 			limiter.RecordFailure(remoteAddr) // well-formed, wrong password
 		}
+		transport.ClearSecret(rconn)
 		rconn.Rewind()
 		rconn.SetDeadline(time.Time{})
 		release()
-		doFallback(rconn, remoteAddr, alpn)
+		// Never tunnel raw HTTP/1.1 fallback inside an upgraded WebSocket.
+		if !transport.IsWSConn(rconn) {
+			doFallback(rconn, remoteAddr, alpn)
+		}
 		return
 	}
 	limiter.RecordSuccess(remoteAddr)
@@ -103,36 +113,53 @@ func handleSession(conn net.Conn, authenticator auth.Authenticator, limiter *aut
 	rconn.SetDeadline(time.Time{})
 	release()
 
-	serveAuthenticated(rconn, header, m)
+	serveAuthenticated(rconn, header, m, authenticator)
 }
 
 // user is the authenticated identity of a session or stream.
 type user struct {
-	stats *metrics.UserStats
-	tag   string // first 8 hex digits of the password hash, for logs
+	stats  *metrics.UserStats
+	hash   string
+	auth   auth.Authenticator
+	udpSem chan struct{}
+	tag    string // first 8 hex digits of the password hash, for logs
 }
 
-func newUser(hash string, m *metrics.Metrics) *user {
-	return &user{stats: m.GetOrCreate(hash), tag: hash[:8]}
+func newUser(hash string, m *metrics.Metrics, authenticator auth.Authenticator) *user {
+	return &user{
+		stats:  m.GetOrCreate(hash),
+		hash:   hash,
+		auth:   authenticator,
+		udpSem: make(chan struct{}, maxUDPPerSession),
+		tag:    hash[:8],
+	}
+}
+
+func (u *user) revoked() bool {
+	return u.auth != nil && !u.auth.Verify(u.hash)
 }
 
 // serveAuthenticated serves a connection whose header carried a valid
 // password: a multiplexed session (phantom-client, trojan-go mux,
 // sing-box/mihomo multiplex) or a single Trojan request.
-func serveAuthenticated(conn net.Conn, h *protocol.Header, m *metrics.Metrics) {
-	u := newUser(h.PasswordHash, m)
+func serveAuthenticated(conn net.Conn, h *protocol.Header, m *metrics.Metrics, authenticator auth.Authenticator) {
+	u := newUser(h.PasswordHash, m, authenticator)
 	req := &h.Request
 	switch {
 	case req.Command == protocol.CmdMux ||
 		(req.Command == protocol.CmdConnect && req.Address.Host == protocol.MuxAddress.Host):
+		transport.ClearSecret(conn)
 		serveMuxSession(conn, u)
 	case req.Command == protocol.CmdConnect && req.Address.Host == singMuxDomain:
+		transport.ClearSecret(conn)
 		noteTrojanClient()
 		serveSingMux(conn, u)
 	default:
 		noteTrojanClient()
 		if req.Command == protocol.CmdConnect {
 			transport.PadRecords(conn)
+		} else {
+			transport.ClearSecret(conn)
 		}
 		dispatch(conn, req, u)
 	}
@@ -170,13 +197,22 @@ func serveMuxSession(conn net.Conn, u *user) {
 		noteTrojanClient()
 	}
 	cc := transport.NewCoalesceConn(conn)
-	pc := transport.NewMuxPadConn(cc, v[0])
-	sess, err := transport.AcceptMuxSessionVersion(&peekedConn{Conn: pc, r: io.MultiReader(bytes.NewReader(v[:]), conn)}, v[0])
+	var base net.Conn = cc
+	var pc *transport.MuxPadConn
+	if !shaped {
+		pc = transport.NewMuxPadConn(cc, v[0])
+		base = pc
+	}
+	sess, pulse, err := transport.AcceptMuxSessionVersion(&peekedConn{Conn: base, r: io.MultiReader(bytes.NewReader(v[:]), conn)}, v[0])
 	if err != nil {
 		log.Debug("not an smux session", "user", u.tag, "err", err)
 		return
 	}
 	defer sess.Close()
+	if pulse != nil {
+		// Its client says when it leaves, unless it has vanished.
+		go closeIdleSmux(sess, muxIdleTimeout, pulse.Silence)
+	}
 	serveSmuxStreams(sess, u, func(st *smux.Stream, u *user, release func()) {
 		if shaped {
 			handleStream(transport.NewMuxStream(st, cc), u, release, shapeStream)
@@ -209,22 +245,40 @@ func (s *trojanMuxStream) Read(b []byte) (int, error) {
 // shapeStream is the server's end of a shaped stream (protocol 0.4).
 func shapeStream(st net.Conn) net.Conn { return transport.NewShapeConn(st, false) }
 
-// serveSmuxStreams runs handle for every stream of sess, with at most
-// maxPendingPerSession streams still sending their request at once.
+// serveSmuxStreams runs handle for every stream of sess, bounding both
+// concurrent pending stream-request parses and total active streams per
+// session, and closing the session immediately if the user was revoked via
+// SIGHUP.
 func serveSmuxStreams(sess *smux.Session, u *user, handle func(*smux.Stream, *user, func())) {
-	sem := make(chan struct{}, maxPendingPerSession)
+	pending := make(chan struct{}, maxPendingPerSession)
+	active := make(chan struct{}, maxActiveStreamsPerSession)
 	for {
 		st, err := sess.AcceptStream()
 		if err != nil {
 			return
 		}
+		if u.revoked() {
+			st.Close()
+			sess.Close()
+			return
+		}
 		select {
-		case sem <- struct{}{}:
+		case active <- struct{}{}:
 		case <-sess.CloseChan():
 			st.Close()
 			return
 		}
-		go handle(st, u, func() { <-sem })
+		select {
+		case pending <- struct{}{}:
+		case <-sess.CloseChan():
+			<-active
+			st.Close()
+			return
+		}
+		go func(st *smux.Stream) {
+			defer func() { <-active }()
+			handle(st, u, func() { <-pending })
+		}(st)
 	}
 }
 
@@ -254,6 +308,13 @@ func handleStream(st net.Conn, u *user, release func(), shape func(net.Conn) net
 func dispatch(conn net.Conn, req *protocol.Request, u *user) {
 	switch req.Command {
 	case protocol.CmdUDP:
+		if u.udpSem != nil && !tryAcquire(u.udpSem) {
+			log.Debug("udp relay limit reached for session", "user", u.tag)
+			return
+		}
+		if u.udpSem != nil {
+			defer func() { <-u.udpSem }()
+		}
 		log.Debug("udp relay", "user", u.tag)
 		handleUDPRelay(conn, u.stats, trojanUDP{})
 	case protocol.CmdConnect:

@@ -204,8 +204,9 @@ func pump(dst io.Writer, src io.Reader, st *pipeState) int64 {
 		}
 		if isTimeout(rerr) && !retried && !st.stopped.Load() && st.idleFor() < st.idle {
 			// The other direction became active just as the deadline fired.
-			// Once only: a source may be unable to recover from a timeout
-			// and report it forever.
+			// Refresh deadlines explicitly before retrying so we cannot
+			// race ahead of the other goroutine's SetDeadline call.
+			st.setDeadlines(time.Now().Add(st.idle))
 			retried = true
 			continue
 		}

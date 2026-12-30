@@ -18,6 +18,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 
 	"github.com/phantom-go/phantom/client"
@@ -44,7 +45,7 @@ func main() {
 		return
 	}
 
-	if isLink(flag.Arg(0)) {
+	if isLink(*configPath) || slices.ContainsFunc(flag.Args(), isLink) {
 		log.Error("a link contains the password and does not belong on the command line, where it stays in the shell's history; run phantom-client --import and paste it")
 		os.Exit(2)
 	}
