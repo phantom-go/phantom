@@ -37,7 +37,8 @@ application -> SOCKS5 -> phantom-client
   - `MuxStream` tells the peer when a stream is abandoned, so a cancelled
     transfer ends at once on both sides.
   - `PulseConn` replaces smux's keep-alive: only the client asks whether the other
-    side is still there, and an idle connection sends nothing.
+    side is still there. An app for phones can turn that off for idle connections,
+    which then send nothing.
   - `CoalesceConn` merges small writes within 300 µs into one TLS record.
   - `ShapeConn` pads the first three writes in each direction of a stream.
   - `PadRecords`, `MuxPadConn` pad the server's first answer to Trojan clients,

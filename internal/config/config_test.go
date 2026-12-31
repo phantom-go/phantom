@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -186,7 +187,7 @@ func TestInsecurePermissionsOfCredentials(t *testing.T) {
 	}
 	dir, elsewhere := t.TempDir(), t.TempDir()
 	file := func(dir string, mode os.FileMode) string {
-		p := filepath.Join(dir, "config.json")
+		p := filepath.Join(dir, fmt.Sprintf("config-%o.json", mode))
 		if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -205,7 +206,7 @@ func TestInsecurePermissionsOfCredentials(t *testing.T) {
 		t.Error("a file elsewhere that its group can read is not reported")
 	}
 	t.Setenv("CREDENTIALS_DIRECTORY", "")
-	if !InsecurePermissions(file(dir, 0o440)) {
+	if !InsecurePermissions(filepath.Join(dir, "config-440.json")) {
 		t.Error("without systemd, a file that its group can read is not reported")
 	}
 }
