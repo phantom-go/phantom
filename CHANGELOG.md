@@ -3,6 +3,34 @@
 Format: [Keep a Changelog](https://keepachangelog.com/). Versions:
 [Semantic Versioning](https://semver.org/).
 
+## [3.5.0] - 2026-12-30
+
+Installing, updating and uninstalling. Protocol unchanged (0.4). In the programs
+only one wrong warning is gone, so there is no hurry to update them.
+
+### Added
+- `docs/client.sh` installs phantom-client on Linux with systemd: it asks for the
+  link, tries it, and starts the client with the machine. Run again, it updates,
+  changes the link, checks or uninstalls. It leaves network settings alone.
+- `docs/install.sh` shows progress. After an installation or an upgrade it signs in
+  to the server and sends a request through it before it reports success.
+
+### Changed
+- An upgrade that does not work goes back to the previous version by itself.
+- Uninstalling the server gives Nginx its original settings back, closes ports 80
+  and 443 where the installer had opened them, and lists what is gone and what
+  stays.
+- Public addresses are read from the machine itself where possible, instead of
+  asking a website.
+
+### Fixed
+- phantom-client: with a configuration file from systemd (`LoadCredential=`) it
+  warned at every start that others could read it.
+- The installer let only one SSH port through the firewall when sshd had several.
+- On a server with `transport` `ws`, the QUIC service failed every few seconds. The
+  installer now turns it off there.
+- Without IPv6 in the kernel, Nginx and with it the installation failed on Debian.
+
 ## [3.4.0] - 2026-12-30
 
 Protocol 0.4, with one rule added about when nothing is carried. It works with all

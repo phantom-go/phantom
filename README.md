@@ -1,6 +1,6 @@
 # Phantom
 
-![Version](https://img.shields.io/badge/version-v3.4.0-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)
+![Version](https://img.shields.io/badge/version-v3.5.0-blue) ![License](https://img.shields.io/badge/license-AGPL--3.0-orange) ![Go](https://img.shields.io/badge/go-1.26.12%2B-00ADD8)
 
 An encrypted proxy with its own protocol, `phantom://`, over TLS, WebSocket or
 HTTP/3 (QUIC).
@@ -32,17 +32,30 @@ HTTP/3 (QUIC).
 Debian / Ubuntu / CentOS, as root:
 
 ```bash
-bash <(curl -sL https://raw.githubusercontent.com/phantom-go/phantom/main/docs/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/phantom-go/phantom/main/docs/install.sh)
 ```
 
-It prints your link and QR code. Run it again to upgrade, uninstall, manage
-users or see a link again. Upgrading keeps users, passwords and certificates.
+It checks that the server works and prints your link and QR code. Run it again to
+upgrade, uninstall, manage users or see a link again. Upgrading keeps users,
+passwords and certificates, and goes back to the old version if the new one does
+not work. Uninstalling gives Nginx its original settings back and closes the ports.
 phantom-client and phantom-server must both be 3.x. See the
 [Changelog](CHANGELOG.md).
 
 ## Connect
 
-Download phantom-client from the
+Linux with systemd, as root:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/phantom-go/phantom/main/docs/client.sh)
+```
+
+It asks for the `phantom://` link, tries it, and starts a SOCKS5 proxy on
+127.0.0.1:1080 with the machine. Run it again to update, change the link, or
+uninstall. It adds a program, a settings file and a service, and leaves network
+settings alone.
+
+Elsewhere, download phantom-client from the
 [releases](https://github.com/phantom-go/phantom/releases), then:
 
 ```bash

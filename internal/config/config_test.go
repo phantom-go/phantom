@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -174,6 +175,38 @@ func TestClientRequiresServerIdentity(t *testing.T) {
 		if err := c.Validate(); (err == nil) != tc.ok {
 			t.Errorf("verify %v, pin %q: %v", c.Client.VerifyEnabled(), tc.pin, err)
 		}
+	}
+}
+
+// A service that systemd gives its settings to warned at every start that they
+// were open to everyone.
+func TestInsecurePermissionsOfCredentials(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no Unix permissions")
+	}
+	dir, elsewhere := t.TempDir(), t.TempDir()
+	file := func(dir string, mode os.FileMode) string {
+		p := filepath.Join(dir, "config.json")
+		if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", dir+"/")
+	for mode, want := range map[os.FileMode]bool{0o400: false, 0o440: false, 0o444: true, 0o460: true} {
+		if got := InsecurePermissions(file(dir, mode)); got != want {
+			t.Errorf("credential with mode %o: insecure=%v, want %v", mode, got, want)
+		}
+	}
+	if !InsecurePermissions(file(elsewhere, 0o440)) {
+		t.Error("a file elsewhere that its group can read is not reported")
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	if !InsecurePermissions(file(dir, 0o440)) {
+		t.Error("without systemd, a file that its group can read is not reported")
 	}
 }
 

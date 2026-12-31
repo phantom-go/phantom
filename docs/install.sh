@@ -7,16 +7,17 @@ set -e
 # https://github.com/phantom-go/phantom
 # ============================================================
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
+if [ -t 1 ]; then
+    RED='\033[0;31m' GREEN='\033[0;32m' YELLOW='\033[1;33m' BLUE='\033[0;34m' NC='\033[0m'
+else
+    RED='' GREEN='' YELLOW='' BLUE='' NC=''
+fi
 
 info()    { echo -e "${GREEN}[+]${NC} $1"; }
 warn()    { echo -e "${YELLOW}[!]${NC} $1"; }
-error()   { echo -e "${RED}[x]${NC} $1"; exit 1; }
+error()   { echo -e "${RED}[x]${NC} $1" >&2; exit 1; }
 prompt()  { echo -e "${BLUE}[?]${NC} $1"; }
+step()    { echo -e "\n${BLUE}[$1/$STEPS]${NC} $2"; }
 
 PHANTOM_VERSION="${PHANTOM_VERSION:-}"
 PHANTOM_DIR="/usr/local/bin"
@@ -29,6 +30,72 @@ SERVICE_FILE_QUIC="/etc/systemd/system/phantom-server-quic.service"
 # Legacy single-mode unit from <=1.0.x installs. Removed on (re)install
 # and uninstall so it cannot linger and double-bind port 443/tcp.
 SERVICE_FILE_LEGACY="/etc/systemd/system/phantom-server.service"
+SYSCTL_FILE="/etc/sysctl.d/99-phantom.conf"
+CERT_HOOK="/etc/letsencrypt/renewal-hooks/deploy/phantom-reload.sh"
+OWN_FILES=("$PHANTOM_DIR/phantom-server" "$CONFIG_DIR" "$SERVICE_FILE_TCP" "$SERVICE_FILE_QUIC"
+    "$SERVICE_FILE_LEGACY" "$SYSCTL_FILE" "$CERT_HOOK")
+UNITS=(phantom-server-tcp phantom-server-quic phantom-server)
+# How this machine was before Phantom, so that uninstalling can put it back.
+BEFORE_DIR="/etc/phantom/before"
+
+# ============================================================
+# Whatever ends this early, also a lost SSH connection
+# ============================================================
+WORK=""        # private folder for downloads, copies and logs; removed at the end
+STEPS=""       # number of steps of what is being done
+TICKER=""      # process that shows that a long step is still going on
+TEST_CLIENT="" # process of the client that tries the server
+ROLLBACK=""    # set while files are being replaced: go back to the old ones
+UNFINISHED=""  # set while a first installation is going on
+NGINX_STOPPED="" # set while a certificate is being made
+
+finish() {
+    local status=$?
+    trap - EXIT
+    trap '' INT TERM HUP PIPE   # a lost connection sends more than one of them
+    set +e
+    [ -z "$TICKER" ] || { kill "$TICKER"; echo; } 2>/dev/null
+    [ -z "$TEST_CLIENT" ] || kill "$TEST_CLIENT" 2>/dev/null
+    [ -z "$NGINX_STOPPED" ] || systemctl start nginx
+    if [ -n "$ROLLBACK" ]; then
+        go_back
+    elif [ -n "$UNFINISHED" ]; then
+        warn "The installation is not complete. Run this again and choose [1] to go on,"
+        warn "or [3] to remove what is there."
+    fi
+    [ -z "$WORK" ] || rm -rf "$WORK"
+    exit "$status"
+}
+
+# Runs a command that takes a while, and shows the time that passes. What it
+# prints goes to a private file; "said" shows the end of that.
+quietly() { # what it does, command
+    local what=$1 start=$SECONDS status=0
+    shift
+    if [ -t 1 ]; then
+        (
+            trap - INT TERM HUP EXIT
+            while kill -0 $$ 2>/dev/null; do
+                printf '\r    %s ... %ds ' "$what" $((SECONDS - start))
+                sleep 1
+            done
+        ) &
+        TICKER=$!
+    else
+        echo "    $what ..."
+    fi
+    ("$@") >"$WORK/log" 2>&1 </dev/null || status=$?
+    if [ -n "$TICKER" ]; then
+        kill "$TICKER" 2>/dev/null || true
+        wait "$TICKER" 2>/dev/null || true
+        TICKER=""
+        printf '\r\033[K'
+    fi
+    [ "$status" -ne 0 ] || info "$what: done ($((SECONDS - start))s)"
+    return "$status"
+}
+
+said() { tail -n "${1:-12}" "$WORK/log" | sed 's/^/      /' >&2; }
 
 validate_version() {
     local v="$1"
@@ -42,8 +109,16 @@ validate_domain() {
     [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
 }
 
+# The address that this machine reaches the internet with. Where the machine has a
+# public one itself, nobody else has to be asked.
 detect_public_ip() {
-    local ip
+    local ip url
+    ip=$(ip -4 route get 9.9.9.9 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1) || true
+    if [[ $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+        ! [[ $ip =~ ^(0|10|127|169\.254|192\.168|192\.0\.0|198\.1[89]|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\. ]]; then
+        printf '%s' "$ip"
+        return 0
+    fi
     for url in https://api.ipify.org https://ifconfig.me; do
         ip=$(curl -fsSL --proto '=https' --tlsv1.2 --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]') || continue
         if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$ip" =~ ^[0-9a-fA-F:]+$ && "$ip" == *:* ]]; then
@@ -55,37 +130,39 @@ detect_public_ip() {
 }
 
 # ============================================================
-# 0. Fetch latest version
-#
-# Used by [1] Install to know which release binary to download.
-# Management actions ([4]/[5]/[6]) don't need this — they only edit
-# the local config — so a network failure here should not block the
-# menu from showing.
+# 0. The version to install: the newest, or $PHANTOM_VERSION
 # ============================================================
 fetch_version() {
-    if [ -n "$PHANTOM_VERSION" ]; then
-        validate_version "$PHANTOM_VERSION" || error "Invalid PHANTOM_VERSION format: $PHANTOM_VERSION"
-        info "Using specified version: $PHANTOM_VERSION"
-        return
+    if [ -z "$PHANTOM_VERSION" ]; then
+        PHANTOM_VERSION=$(curl -fsSI --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 20 \
+            --retry 2 --retry-delay 3 https://github.com/phantom-go/phantom/releases/latest 2>/dev/null |
+            tr -d '\r' | sed -n 's|^[Ll]ocation:.*/tag/||p' | tail -1) || true
+        [ -n "$PHANTOM_VERSION" ] || error "GitHub does not answer. Nothing has been changed; please try again later."
     fi
-    info "Fetching latest Phantom version..."
-    PHANTOM_VERSION=$(curl -fsSI --proto '=https' --tlsv1.2 --max-time 10 https://github.com/phantom-go/phantom/releases/latest 2>/dev/null | grep -i '^location:' | grep -oP 'tag/\K[^"[:space:]]+' | head -1 | tr -d '\r' || true)
-    if [ -z "$PHANTOM_VERSION" ] || ! validate_version "$PHANTOM_VERSION"; then
-        warn "Could not fetch latest version (network issue or GitHub unreachable)."
-        warn "Install action will be unavailable; management actions still work on the local config."
-        PHANTOM_VERSION="unknown"
-    else
-        info "Latest version: $PHANTOM_VERSION"
-    fi
+    validate_version "$PHANTOM_VERSION" || error "This is not a version: $PHANTOM_VERSION"
+}
+
+installed_version() {
+    powerless "$PHANTOM_DIR/phantom-server" --version 2>/dev/null | awk 'NR == 1 {print $2}'
 }
 
 # ============================================================
-# 1. Check root
+# 1. Checks before anything is changed
 # ============================================================
 check_root() {
-    if [ "$EUID" -ne 0 ]; then
-        error "Please run as root: sudo bash install.sh"
-    fi
+    [ "$EUID" -eq 0 ] || error "Please become root first (sudo -i), then run it again."
+}
+
+names() { # reads what ss prints, and tells the programs in it
+    grep -o '(("[^"]*"' | cut -d'"' -f2 | sort -u
+}
+
+check_ports() {
+    local who
+    who=$(ss -Hltnup 'sport = :443' | names | grep -vx phantom-server | head -1) || true
+    [ -z "$who" ] || error "Port 443 is in use by \"$who\", and Phantom needs it. Nothing has been changed."
+    who=$(ss -Hltnp 'sport = :8080' | awk '$4 ~ /^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]):/' | names | grep -vx nginx | head -1) || true
+    [ -z "$who" ] || error "Port 8080 is in use by \"$who\", and the website behind Phantom needs it. Nothing has been changed."
 }
 
 # ============================================================
@@ -94,55 +171,73 @@ check_root() {
 detect_os() {
     if [ -f /etc/debian_version ]; then
         OS="debian"
-        PKG="apt-get"
         WEB_ROOT="/var/www/html"
     elif [ -f /etc/redhat-release ]; then
         OS="redhat"
-        PKG="yum"
         WEB_ROOT="/usr/share/nginx/html"
     else
         error "Unsupported OS. Only Debian/Ubuntu/CentOS are supported."
     fi
+    [ -d /run/systemd/system ] || error "This needs systemd."
+    case $(uname -m) in
+        x86_64)  ARCH="amd64" ;;
+        aarch64) ARCH="arm64" ;;
+        *)       error "There is no build for $(uname -m)." ;;
+    esac
     info "Detected OS: $OS"
 }
 
 # ============================================================
-# 3. Detect SSH port
+# 3. Detect SSH ports: the one in use, and all that sshd is set to
 # ============================================================
-detect_ssh_port() {
-    SSH_PORT=$(echo "${SSH_CONNECTION:-}" | awk '{print $4}')
-    if [ -z "$SSH_PORT" ] && command -v sshd &>/dev/null; then
-        SSH_PORT=$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}')
+detect_ssh_ports() {
+    SSH_PORTS=$({
+        echo "${SSH_CONNECTION:-}" | awk '{print $4}'
+        sshd -T 2>/dev/null | awk '/^port / {print $2}'
+    } | grep -E '^[0-9]{1,5}$' | sort -un | xargs) || true
+    if [ -z "$SSH_PORTS" ]; then
+        SSH_PORTS=$(ss -tnlp 2>/dev/null | awk '/sshd|ssh\.socket/ {print $4}' | awk -F: '{print $NF}' | grep -E '^[0-9]+$' | head -1 || true)
     fi
-    if [ -z "$SSH_PORT" ]; then
-        SSH_PORT=$(ss -tnlp 2>/dev/null | awk '/sshd|ssh\.socket/ {print $4}' | awk -F: '{print $NF}' | grep -E '^[0-9]+$' | head -1 || true)
-    fi
-    if ! [[ "${SSH_PORT:-}" =~ ^[0-9]+$ ]] || [ "$SSH_PORT" -lt 1 ] || [ "$SSH_PORT" -gt 65535 ]; then
-        SSH_PORT=22
-    fi
-    warn "Detected SSH port: $SSH_PORT — this port will be kept open in firewall."
+    SSH_PORTS=${SSH_PORTS:-22}
+    warn "SSH uses port ${SSH_PORTS// /, }. The firewall will keep that open."
 }
 
 # ============================================================
-# 4. Ask domain
+# 4. Domain
 # ============================================================
 ask_domain() {
     echo ""
     prompt "Do you have a domain name pointing to this server? (recommended for best security)"
-    read -rp "Domain name (leave empty to use IP only): " DOMAIN
+    while true; do
+        read -rp "Domain name (leave empty to use IP only): " DOMAIN || error "No answer."
+        DOMAIN=${DOMAIN//[[:space:]]/}
+        if [ -z "$DOMAIN" ] || validate_domain "$DOMAIN"; then break; fi
+        warn "This is not a domain name: $DOMAIN"
+    done
+}
 
-    SERVER_IP=$(detect_public_ip) || error "Could not determine server public IP address."
-    if [ -n "$DOMAIN" ]; then
-        validate_domain "$DOMAIN" || error "Invalid domain name: $DOMAIN"
-        info "Checking DNS for $DOMAIN..."
-        DOMAIN_IP=$(dig +short "$DOMAIN" A | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | tail -1 || true)
-
-        if [ -z "$DOMAIN_IP" ] || [ "$SERVER_IP" != "$DOMAIN_IP" ]; then
-            warn "DNS mismatch: $DOMAIN resolves to ${DOMAIN_IP:-<none>}, but this server IP is $SERVER_IP"
-            warn "Please update your DNS A record to $SERVER_IP and re-run this installer."
-            error "DNS check failed."
+# Let's Encrypt gives a certificate only for a name that leads here.
+check_domain() {
+    local type=A found
+    SERVER_IP=$(detect_public_ip) || error "Could not find out the public address of this server."
+    [[ $SERVER_IP != *:* ]] || type=AAAA
+    while [ -n "$DOMAIN" ]; do
+        found=$(dig +short "$DOMAIN" "$type" 2>/dev/null | grep -E '^[0-9a-fA-F.:]+$' || true)
+        if grep -qxF "$SERVER_IP" <<<"$found"; then
+            info "$DOMAIN leads to this server ($SERVER_IP)."
+            break
         fi
-        info "DNS check passed: $DOMAIN -> $SERVER_IP"
+        warn "$DOMAIN leads to ${found:-nowhere}, but this server is $SERVER_IP."
+        warn "Please set its DNS $type record to $SERVER_IP. That can take some minutes."
+        read -rp "Press Enter to check again, or type another domain, or \"none\" to go on without: " found || error "No answer."
+        found=${found//[[:space:]]/}
+        case $found in
+            "")   ;;
+            none) DOMAIN="" ;;
+            *)    if validate_domain "$found"; then DOMAIN=$found; else warn "This is not a domain name: $found"; fi ;;
+        esac
+    done
+    if [ -n "$DOMAIN" ]; then
         USE_DOMAIN=true
     else
         warn "No domain provided. Will use self-signed certificate (lower security)."
@@ -153,94 +248,146 @@ ask_domain() {
 # ============================================================
 # 5. Install dependencies
 # ============================================================
+
+# No questions: nobody would see them. Settings of packages that are here already
+# stay as they are, and other programs are not restarted.
+packages() {
+    if [ "$OS" = "debian" ]; then
+        DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -y -o DPkg::Lock::Timeout=300 \
+            -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
+    else
+        yum -y "$@"
+    fi
+}
+
+# The website that the nginx package of Debian comes with needs IPv6. Without that
+# in the kernel nginx does not start, and the package counts as broken.
+nginx_without_ipv6() {
+    local site=/etc/nginx/sites-available/default
+    [ "$OS" = "debian" ] && [ ! -e /proc/net/if_inet6 ] && grep -qs '^[[:space:]]*listen \[::\]' "$site" || return 1
+    sed -i 's/^\([[:space:]]*\)\(listen \[::\]\)/\1# \2/' "$site"
+}
+
 install_deps() {
-    info "Installing dependencies..."
+    local wanted
     if [ "$OS" = "debian" ]; then
-        apt-get update -qq
-        apt-get install -y -qq nginx ufw curl dnsutils openssl python3 qrencode uuid-runtime
+        quietly "Reading the list of packages" packages update || {
+            said
+            warn "Not all lists of packages could be read. Going on with what is there."
+        }
+        wanted="nginx ufw curl dnsutils openssl python3 qrencode uuid-runtime"
     else
-        if ! rpm -q epel-release >/dev/null 2>&1; then
-            yum install -y -q epel-release || true
-        fi
-        yum install -y -q nginx curl bind-utils openssl python3 qrencode util-linux
-        if ! command -v ufw &>/dev/null; then
-            warn "UFW is not natively available on RedHat. Firewall configuration will be skipped on this OS."
-            warn "Consider configuring firewalld manually to allow ports 80, 443/tcp, and 443/udp."
-        fi
+        rpm -q epel-release >/dev/null 2>&1 || quietly "Adding the EPEL packages" packages install epel-release || true
+        wanted="nginx curl bind-utils openssl python3 qrencode util-linux"
     fi
-    info "Dependencies installed."
-}
-
-install_certbot() {
-    if [ "$USE_DOMAIN" != true ]; then
-        return
-    fi
-    if [ "$OS" = "debian" ]; then
-        apt-get install -y -qq certbot
-    else
-        yum install -y -q certbot
+    [ -z "$DOMAIN" ] || wanted="$wanted certbot"
+    # shellcheck disable=SC2086 # a list of names
+    if ! quietly "Installing packages" packages install $wanted; then
+        if ! nginx_without_ipv6 || ! quietly "Installing nginx without IPv6" packages install $wanted; then
+            said
+            error "The packages could not be installed."
+        fi
     fi
 }
 
 # ============================================================
-# 6. Download phantom-server
+# 6. Download
 # ============================================================
+
+# Errors like 503 pass, so it tries five times; a download that stands still is
+# given up.
+fetch() { # URL, file, "bar" to show progress
+    local show=(-sS) code try
+    [ "${3:-}" = bar ] && [ -t 2 ] && show=(--progress-bar)
+    for try in 1 2 3 4 5; do
+        code=$(curl -fL "${show[@]}" --proto '=https' --tlsv1.2 --connect-timeout 10 --speed-limit 1000 --speed-time 20 \
+            -w '%{http_code}' "$1" -o "$2") && return 0
+        [ "$code" != 404 ] && [ "$try" != 5 ] || return 1
+        echo "    Trying again ..."
+        sleep 3
+    done
+}
+
+# Leaves phantom-server, and the phantom-client that tries it, in $WORK. Nothing on
+# the machine changes here. Without a matching checksum there are no programs.
 download_phantom() {
-    validate_version "$PHANTOM_VERSION" || error "Invalid PHANTOM_VERSION: $PHANTOM_VERSION"
-    info "Downloading phantom-server $PHANTOM_VERSION..."
-    ARCH=$(uname -m)
-    case $ARCH in
-        x86_64)  ARCH="amd64" ;;
-        aarch64) ARCH="arm64" ;;
-        *)       error "Unsupported architecture: $ARCH" ;;
-    esac
-
     local base="https://github.com/phantom-go/phantom/releases/download/${PHANTOM_VERSION}"
-    local archive="phantom-${PHANTOM_VERSION}-linux-${ARCH}.tar.gz"
-    URL="${base}/${archive}"
-
-    # Private, unpredictable work dir. Cleaned on both normal return and exit.
-    local work
-    work=$(mktemp -d) || error "mktemp failed"
-    trap 'rm -rf "$work"' EXIT RETURN
-
-    if ! curl -fsSL --proto '=https' --tlsv1.2 "$URL" -o "$work/$archive"; then
-        error "Failed to download binary from GitHub ($URL). Check the version tag and network connection."
+    local archive="phantom-${PHANTOM_VERSION}-linux-${ARCH}.tar.gz" want
+    fetch "$base/$archive" "$WORK/$archive" bar || error "Could not download $archive. Please try again later."
+    fetch "$base/SHA256SUMS" "$WORK/SHA256SUMS" || error "Could not download the checksums. Please try again later."
+    want=$(tr -d '\r' <"$WORK/SHA256SUMS" | awk -v f="$archive" '$2 == f {print $1; exit}')
+    [[ $want =~ ^[0-9a-f]{64}$ ]] || error "There is no checksum for $archive."
+    [ "$(sha256sum "$WORK/$archive" | cut -d' ' -f1)" = "$want" ] || error "The checksum of $archive is WRONG."
+    info "The checksum is right."
+    # Where GitHub's own tool is signed in, also check who built the file.
+    if command -v gh &>/dev/null && gh auth status >/dev/null 2>&1; then
+        gh attestation verify "$WORK/$archive" -R phantom-go/phantom >/dev/null 2>&1 ||
+            error "GitHub does not confirm that $archive was built by the project."
+        info "GitHub confirms who built it."
     fi
+    tar -xzf "$WORK/$archive" -C "$WORK" --no-same-owner phantom-server phantom-client || error "The archive could not be unpacked. Is the disk full?"
+    chmod 755 "$WORK/phantom-server" "$WORK/phantom-client"
+    [ "$(powerless "$WORK/phantom-server" --version 2>/dev/null | awk 'NR == 1 {print $2}')" = "$PHANTOM_VERSION" ] ||
+        error "The new program does not run, or is not $PHANTOM_VERSION. If programs may not run from $WORK, set TMPDIR=/var/tmp."
+}
 
-    # Fail closed on missing or mismatched SHA256SUMS.
-    if ! curl -fsSL --proto '=https' --tlsv1.2 "${base}/SHA256SUMS" -o "$work/SHA256SUMS"; then
-        error "Failed to download SHA256SUMS for $PHANTOM_VERSION; refusing to install unverified binary."
-    fi
-    local expected_line
-    expected_line=$(tr -d '\r' < "$work/SHA256SUMS" | awk -v f="$archive" '$2 == f { print $1 "  " $2; exit }')
-    if [ -z "$expected_line" ] || ! (cd "$work" && printf '%s\n' "$expected_line" | sha256sum -c --status -); then
-        error "Checksum verification FAILED for $archive. Aborting."
-    fi
-    info "Checksum verified."
-    if command -v gh &>/dev/null; then
-        if gh attestation verify "$work/$archive" -R phantom-go/phantom >/dev/null 2>&1; then
-            info "Sigstore build provenance verified."
-        else
-            warn "Sigstore attestation verification failed or unavailable; proceeding on SHA256SUMS."
-        fi
-    fi
+# Runs a program without any rights, not even those of a user that exists, for a
+# minute at most.
+NOBODY=60600   # a number that neither Linux distributions nor systemd give to anyone
+while getent passwd "$NOBODY" || getent group "$NOBODY" || pgrep -u "$NOBODY"; do NOBODY=$((NOBODY + 1)); done >/dev/null 2>&1
+powerless() {
+    (cd / && exec timeout --foreground 60 setpriv --reuid="$NOBODY" --regid="$NOBODY" --clear-groups --no-new-privs \
+        --bounding-set=-all --inh-caps=-all "$@")
+}
 
-    if ! tar -xzf "$work/$archive" -C "$work" --no-same-owner phantom-server; then
-        error "Downloaded archive is corrupt or does not contain phantom-server."
-    fi
+# In one step, so that there is no moment without a complete program.
+install_program() {
+    install -m 0755 -o root -g root "$WORK/phantom-server" "$PHANTOM_DIR/phantom-server.new"
+    mv -f "$PHANTOM_DIR/phantom-server.new" "$PHANTOM_DIR/phantom-server"
+}
 
-    install -m 0755 -o root -g root "$work/phantom-server" "$PHANTOM_DIR/phantom-server"
-    rm -rf "$work"
-    trap - EXIT RETURN
-    info "phantom-server installed to $PHANTOM_DIR/phantom-server"
+# ============================================================
+# 6a. How the machine was before Phantom
+#
+# Only a first installation can tell. What an earlier run has written down stays.
+# ============================================================
+remember() {
+    if [ -d "$BEFORE_DIR" ] || [ -f "$CONFIG_DIR/config.json" ]; then return 0; fi
+    install -d -m 755 "$CONFIG_DIR"
+    install -d -m 700 "$BEFORE_DIR"
+    command -v nginx &>/dev/null || touch "$BEFORE_DIR/no-nginx"
+    if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        ufw show added >"$BEFORE_DIR/ufw" 2>/dev/null || true
+    else
+        : >"$BEFORE_DIR/ufw"
+    fi
+    sysctl net.core.rmem_max net.core.wmem_max net.core.default_qdisc net.ipv4.tcp_congestion_control \
+        >"$BEFORE_DIR/sysctl" 2>/dev/null || true
+}
+
+remember_website() { # file that is about to be replaced
+    if [ ! -d "$BEFORE_DIR" ] || [ -e "$BEFORE_DIR/website" ]; then return 0; fi
+    mkdir "$BEFORE_DIR/website"
+    [ ! -f "$1" ] || cp -p "$1" "$BEFORE_DIR/website/site"
+    [ ! -f /etc/nginx/conf.d/welcome.conf ] || cp -p /etc/nginx/conf.d/welcome.conf "$BEFORE_DIR/website/"
+    [ -e /etc/nginx/sites-enabled/default ] || touch "$BEFORE_DIR/website/not-enabled"
+}
+
+website_file() {
+    if [ "$OS" = "debian" ]; then
+        echo /etc/nginx/sites-available/default
+    else
+        echo /etc/nginx/conf.d/default.conf
+    fi
 }
 
 # ============================================================
 # 7. Configure Nginx (Preserve default welcome page, enable HTTP/2)
 # ============================================================
 configure_nginx() {
-    info "Configuring Nginx fallback server (default welcome page)..."
+    local nginx_conf
+    nginx_conf=$(website_file)
+    remember_website "$nginx_conf"
 
     mkdir -p "$WEB_ROOT"
     if [ ! -f "$WEB_ROOT/index.html" ] && [ ! -f "$WEB_ROOT/index.nginx-debian.html" ]; then
@@ -258,15 +405,9 @@ configure_nginx() {
 </body>
 </html>
 EOF
+        [ ! -d "$BEFORE_DIR" ] || touch "$BEFORE_DIR/website/no-index"
     fi
-
-    local nginx_conf=""
-    if [ "$OS" = "debian" ]; then
-        nginx_conf="/etc/nginx/sites-available/default"
-    else
-        nginx_conf="/etc/nginx/conf.d/default.conf"
-        rm -f /etc/nginx/conf.d/welcome.conf 2>/dev/null || true
-    fi
+    [ "$OS" = "debian" ] || rm -f /etc/nginx/conf.d/welcome.conf
 
     # The fallback site: HTTP/1.1 on 127.0.0.1:8080. phantom-server's TCP
     # listener offers HTTP/1.1 only (an HTTP/2 server would have to speak
@@ -292,16 +433,29 @@ EOF
         ln -sf /etc/nginx/sites-available/default /etc/nginx/sites-enabled/default 2>/dev/null || true
     fi
 
-    systemctl restart nginx
-
-    if [ "$USE_DOMAIN" = true ]; then
-        info "Obtaining Let's Encrypt certificate for $DOMAIN via Certbot..."
-        systemctl stop nginx || true
-        certbot certonly --standalone -d "$DOMAIN" --non-interactive --agree-tos \
-            --register-unsafely-without-email 2>/dev/null || true
-        systemctl start nginx
+    if ! nginx -t >"$WORK/log" 2>&1 || ! systemctl restart nginx 2>>"$WORK/log"; then
+        said
+        error "Nginx does not accept its settings."
     fi
-    info "Nginx fallback environment configured."
+    info "The website that visitors without the password see is ready."
+}
+
+get_certificate() {
+    [ "$USE_DOMAIN" = true ] || return 0
+    local had=""
+    [ ! -d "/etc/letsencrypt/live/$DOMAIN" ] || had=yes
+    NGINX_STOPPED=yes
+    systemctl stop nginx || true
+    if quietly "Asking Let's Encrypt for a certificate" certbot certonly --standalone -d "$DOMAIN" \
+        --non-interactive --agree-tos --register-unsafely-without-email; then
+        if [ -d "$BEFORE_DIR" ] && [ -z "$had" ]; then echo "$DOMAIN" >"$BEFORE_DIR/certificate"; fi
+    else
+        said 8
+        warn "Let's Encrypt gave no certificate. It has to reach port 80 of this server; please"
+        warn "check that the provider's firewall lets it in."
+    fi
+    systemctl start nginx
+    NGINX_STOPPED=""
 }
 
 # ============================================================
@@ -328,7 +482,8 @@ generate_config() {
         echo "$DOMAIN" > "$DOMAIN_FILE"
     else
         if [ "$USE_DOMAIN" = true ]; then
-            warn "Certbot failed to obtain certificate. Falling back to self-signed."
+            warn "Going on with a self-signed certificate. To try the domain again, run this again"
+            warn "and choose [1]; that makes a new password and new links."
             USE_DOMAIN=false
         fi
         # ECDSA P-256: faster handshakes and smaller certs than RSA-2048.
@@ -370,21 +525,22 @@ EOF
 # ============================================================
 configure_firewall() {
     if ! command -v ufw &>/dev/null; then
+        warn "There is no ufw here, so the firewall stays as it is. If there is one, open ports"
+        warn "80/tcp, 443/tcp and 443/udp yourself."
         return
     fi
 
-    info "Configuring UFW firewall (preserving existing rules)..."
     ufw default deny incoming > /dev/null
     ufw default allow outgoing > /dev/null
-    ufw allow "$SSH_PORT/tcp" comment "SSH" > /dev/null
+    local port
+    for port in $SSH_PORTS; do ufw allow "$port/tcp" comment "SSH" > /dev/null; done
     ufw allow 80/tcp comment "HTTP" > /dev/null
     ufw allow 443/tcp comment "HTTPS" > /dev/null
     ufw allow 443/udp comment "QUIC (HTTP/3)" > /dev/null
 
-    echo ""
-    warn "Enabling UFW firewall now (SSH port $SSH_PORT allowed)."
     ufw --force enable > /dev/null
-    info "Firewall enabled. Please verify SSH access in a new terminal before closing this session."
+    info "The firewall is on. Open: ${SSH_PORTS// /, } (SSH), 80/tcp, 443/tcp, 443/udp, and what was open before."
+    warn "Please check that you can sign in from a second terminal before you close this one."
 }
 
 # ============================================================
@@ -439,7 +595,7 @@ fix_permissions() {
 # privilege. BBR + fq markedly improve TCP throughput on long, lossy paths.
 # ============================================================
 configure_sysctl() {
-    local conf=/etc/sysctl.d/99-phantom.conf
+    local conf=$SYSCTL_FILE
     {
         echo "# Managed by the Phantom installer."
         echo "net.core.rmem_max = 7500000"
@@ -462,7 +618,7 @@ install_cert_hook() {
     validate_domain "$domain" || error "Refusing to install cert hook for invalid domain: $domain"
     [ -d /etc/letsencrypt ] || return 0
     mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-    local hook=/etc/letsencrypt/renewal-hooks/deploy/phantom-reload.sh
+    local hook=$CERT_HOOK
     {
         printf '#!/bin/sh\nset -e\n'
         printf "LIVE='/etc/letsencrypt/live/%s'\n" "$domain"
@@ -599,9 +755,112 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable phantom-server-tcp phantom-server-quic > /dev/null
-    systemctl restart phantom-server-tcp phantom-server-quic
-    info "phantom-server TCP + QUIC services installed and started."
+    # phantom-server does not start with both QUIC and WebSocket.
+    ACTIVE_UNITS=(phantom-server-tcp phantom-server-quic)
+    if [ "$(tcp_type)" = ws ]; then
+        ACTIVE_UNITS=(phantom-server-tcp)
+        systemctl disable --now phantom-server-quic >/dev/null 2>&1 || true
+    fi
+    systemctl enable "${ACTIVE_UNITS[@]}" >/dev/null 2>&1
+    systemctl restart "${ACTIVE_UNITS[@]}" || true   # check_server tells what is wrong
+}
+
+# ============================================================
+# 10a. Does it work?
+# ============================================================
+
+# Waits until a service runs, and goes on running: one that ends at once is started
+# again by systemd, and looks well in between.
+runs() { # service
+    local pid before=""
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        pid=$(systemctl show -p MainPID --value "$1")
+        if [ "$pid" != 0 ] && [ "$pid" = "$before" ]; then return 0; fi
+        before=$pid
+        sleep 1
+    done
+    return 1
+}
+
+why_no_sign_in() {
+    sed -n 's/^Could not reach the server: /      /p; s/.* err=/      /p' "$WORK/log" >&2
+}
+
+why_not() { # service
+    echo "    What it says:" >&2
+    journalctl -u "$1" -t phantom-server -n 5 -q --no-pager -o cat 2>/dev/null | uniq | sed 's/^/      /' >&2
+}
+
+# Signs in to the server like any client, with the first password and the client of
+# the same release. That one runs without rights and gets the link through its
+# input. With "through", a request also goes to GitHub and back: it shows that the
+# server finds addresses and reaches the internet.
+sign_in() { # tcp, ws or quic; "through"
+    local HOST=127.0.0.1 ALLOW_INSECURE=1 CERT_PIN port=${LISTEN##*:} dir="$WORK/try" at link
+    case ${LISTEN%:*} in "" | 0.0.0.0 | "[::]") ;; *) HOST=${LISTEN%:*}; HOST=${HOST//[\[\]]/} ;; esac
+    read_cert_pin "$(json_value cert_file)"
+    link=$(phantom_uri "${PASSWORDS_ARR[0]}" "$1")
+    link=${link/:443?type=/:$port?type=}
+    rm -rf "$dir"
+    install -d -m 700 -o "$NOBODY" -g "$NOBODY" "$dir"
+    printf '%s\n' "$link" | powerless "$WORK/phantom-client" --import --config "$dir/c.json" >"$WORK/log" 2>&1 || return 1
+    grep -q '^Connected:' "$WORK/log" || return 1
+    [ "${2:-}" = through ] || return 0
+
+    at=127.0.0.1:$((20000 + RANDOM))
+    sed "s/127\.0\.0\.1:1080/$at/" "$dir/c.json" >"$dir/d.json"
+    chown "$NOBODY:$NOBODY" "$dir/d.json" && chmod 600 "$dir/d.json"
+    (cd / && exec setpriv --reuid="$NOBODY" --regid="$NOBODY" --clear-groups --no-new-privs --bounding-set=-all \
+        --inh-caps=-all "$WORK/phantom-client" --config "$dir/d.json") >"$WORK/log" 2>&1 &
+    TEST_CLIENT=$!
+    local status=0
+    curl -fsS -o /dev/null --max-time 20 --retry 5 --retry-delay 1 --retry-connrefused --proxy "socks5h://$at" \
+        https://github.com/phantom-go/phantom/releases/latest 2>/dev/null || status=1
+    kill "$TEST_CLIENT" 2>/dev/null || true
+    wait "$TEST_CLIENT" 2>/dev/null || true
+    TEST_CLIENT=""
+    return "$status"
+}
+
+json_value() { # setting of the server
+    python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["server"].get(sys.argv[2]) or "")' "$CONFIG_DIR/config.json" "$1"
+}
+
+read_settings() {
+    load_passwords
+    LISTEN=$(json_value listen)
+    LISTEN=${LISTEN:-:443}
+    WS_PATH=$(json_value ws_path)
+}
+
+check_server() {
+    local unit
+    for unit in "${ACTIVE_UNITS[@]}"; do
+        runs "$unit" || { why_not "$unit"; error "$unit does not start."; }
+    done
+    info "It runs, and starts with the machine."
+    read_settings
+    sign_in "$(tcp_type)" || { why_no_sign_in; error "Signing in over TCP fails."; }
+    if [ "$(tcp_type)" = ws ]; then
+        info "Signing in works, over WebSocket. QUIC is off: it cannot be used together with that."
+    else
+        sign_in quic || { why_no_sign_in; error "Signing in over QUIC fails."; }
+        info "Signing in works, over TCP and over QUIC."
+    fi
+    if curl -ksS -o /dev/null --max-time 10 "https://127.0.0.1:${LISTEN##*:}/" 2>/dev/null; then
+        info "Visitors without the password see the website."
+    else
+        warn "Visitors without the password see NO website, which makes the server stand out."
+        warn "Please check Nginx:  systemctl status nginx"
+    fi
+    if sign_in "$(tcp_type)" through; then
+        PASSES=yes
+        info "A request through the server has arrived."
+    else
+        PASSES=no
+        warn "A request through the server did not come back. It asks Quad9, Cloudflare or"
+        warn "AdGuard for addresses, over TCP ports 853 and 443; the provider may block that."
+    fi
 }
 
 # ============================================================
@@ -642,7 +901,8 @@ print_info() {
     echo ""
     echo -e "${GREEN}  Phantom URI — QUIC:${NC}"
     echo "  $PHANTOM_URI_QUIC"
-    echo "  On your computer, run  phantom-client --import  and paste a link."
+    echo "  On a Linux computer, this sets up phantom-client. It asks for a link:"
+    echo "  bash <(curl -fsSL https://raw.githubusercontent.com/phantom-go/phantom/main/docs/client.sh)"
     echo ""
     if command -v qrencode &>/dev/null; then
         echo "  [Phantom QR Code]"
@@ -656,6 +916,8 @@ print_info() {
     echo ""
     echo "============================================================"
     echo ""
+    warn "This has been checked from the server itself. If a client cannot connect, the"
+    warn "provider's own firewall has to let in port 443, TCP and UDP."
     info "Config saved at: $CONFIG_DIR/config.json"
     info "To reload config: systemctl reload phantom-server-tcp phantom-server-quic"
     info "To check status:  systemctl status phantom-server-tcp phantom-server-quic"
@@ -714,15 +976,9 @@ resolve_host_mode() {
         HOST=$(echo "$cert_file" | sed -E 's|/etc/letsencrypt/live/([^/]+)/.*|\1|')
         ALLOW_INSECURE=0
     else
-        # Self-signed cert path — recover the public IP at runtime.
-        # Validate the response looks like an IP literal; some hosts behind
-        # captive portals or proxies return HTML or error text instead.
+        # Self-signed certificate: the address is the server's own.
         local ip
-        ip=$(curl -s --max-time 5 https://api.ipify.org 2>/dev/null || true)
-        if ! echo "$ip" | grep -qE '^([0-9]+\.){3}[0-9]+$|^[0-9a-fA-F:]+$'; then
-            ip=$(curl -s --max-time 5 https://ifconfig.me 2>/dev/null || true)
-        fi
-        if ! echo "$ip" | grep -qE '^([0-9]+\.){3}[0-9]+$|^[0-9a-fA-F:]+$'; then
+        if ! ip=$(detect_public_ip); then
             warn "Could not determine public IP. URI will use <your-server-ip> placeholder."
             ip="<your-server-ip>"
         fi
@@ -731,11 +987,17 @@ resolve_host_mode() {
     fi
     read_cert_pin "$cert_file"
 
-    LINK_TYPE=tcp
-    if grep -qE '"transport"\s*:\s*"ws"' "$CONFIG_DIR/config.json" 2>/dev/null; then
-        LINK_TYPE=ws
-    fi
+    LINK_TYPE=$(tcp_type)
     WS_PATH=$(grep -oP '"ws_path"\s*:\s*"\K[^"]+' "$CONFIG_DIR/config.json" 2>/dev/null || true)
+}
+
+# The transport that the TCP port speaks.
+tcp_type() {
+    if grep -qE '"transport"\s*:\s*"ws"' "$CONFIG_DIR/config.json" 2>/dev/null; then
+        echo ws
+    else
+        echo tcp
+    fi
 }
 
 # Parse the passwords array out of config.json into the global PASSWORDS_ARR.
@@ -1007,33 +1269,147 @@ remove_user() {
 # ============================================================
 # Uninstall
 # ============================================================
-uninstall() {
-    check_root
-    warn "This will remove Phantom and all its configuration:"
-    warn "  - /usr/local/bin/phantom-server"
-    warn "  - $SERVICE_FILE_TCP"
-    warn "  - $SERVICE_FILE_QUIC"
-    warn "  - /etc/phantom/ (config and self-signed certificates)"
-    warn "  - /etc/sysctl.d/99-phantom.conf (network tuning; takes full effect after reboot)"
-    read -rp "Are you sure? [y/N]: " CONFIRM
-    if [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ]; then
-        info "Uninstall cancelled."
-        exit 0
-    fi
 
-    # Stop/disable all current and legacy units.
-    systemctl stop phantom-server-tcp phantom-server-quic phantom-server 2>/dev/null || true
-    systemctl disable phantom-server-tcp phantom-server-quic phantom-server 2>/dev/null || true
-    rm -f /usr/local/bin/phantom-server
+# Whether a website file is one that this installer has written, in any version,
+# and that nobody has changed since.
+is_ours() {
+    [ -f "$1" ] && ! sed 's/^[[:space:]]*//' "$1" | grep -vxE \
+        -e '|server \{|\}|http2 on;|server_name _;|server_tokens off;|location / \{|try_files \$uri \$uri/ =404;' \
+        -e 'listen 127\.0\.0\.1:808[01]( http2)? default_server;' \
+        -e "add_header Alt-Svc 'h3=\":443\"; ma=86400' always;" \
+        -e "root $WEB_ROOT;" -e 'index index\.html index\.htm index\.nginx-debian\.html;' | grep -q .
+}
+
+other_websites() {
+    find /etc/nginx/sites-enabled /etc/nginx/conf.d -mindepth 1 ! -name default ! -name default.conf ! -name welcome.conf 2>/dev/null | grep -q .
+}
+
+restore_website() {
+    local site was="$BEFORE_DIR/website"
+    site=$(website_file)
+    command -v nginx &>/dev/null && [ -f "$site" ] || return 0
+    if ! is_ours "$site"; then
+        ! grep -q 'listen 127\.0\.0\.1:8080' "$site" || KEPT+=("$site: it has been changed since Phantom was installed")
+        return 0
+    fi
+    rm -f "$site"
+    if [ -d "$was" ]; then
+        [ ! -f "$was/site" ] || cp -p "$was/site" "$site"
+        [ ! -f "$was/welcome.conf" ] || cp -p "$was/welcome.conf" /etc/nginx/conf.d/
+        [ ! -e "$was/not-enabled" ] || rm -f /etc/nginx/sites-enabled/default
+        [ ! -e "$was/no-index" ] || rm -f "$WEB_ROOT/index.html"
+    elif [ "$OS" = "debian" ]; then
+        # Installed before the original was kept: the package still has it.
+        quietly "Getting the original website from the nginx package" packages \
+            -o Dpkg::Options::=--force-confmiss --reinstall install nginx-common || true
+        if [ ! -f "$site" ]; then
+            rm -f /etc/nginx/sites-enabled/default
+            KEPT+=("nginx, without a website. To get the original: apt-get -o Dpkg::Options::=--force-confmiss --reinstall install nginx-common")
+        fi
+        nginx_without_ipv6 || true
+    fi
+    if [ -e "$BEFORE_DIR/no-nginx" ] && ! other_websites; then
+        systemctl disable --now nginx >/dev/null 2>&1 || true
+        DONE+=("nginx: stopped, with its original settings. It was not here before Phantom")
+    elif nginx -t >/dev/null 2>&1 && systemctl restart nginx 2>/dev/null; then
+        DONE+=("nginx: back to its original website")
+    else
+        KEPT+=("nginx does not start. This tells why: nginx -t")
+    fi
+}
+
+# Only rules that carry the installer's own comment, and never that for SSH. A port
+# that was open before Phantom stays open.
+close_ports() {
+    command -v ufw &>/dev/null || return 0
+    local rule port name rules
+    rules=$(ufw show added 2>/dev/null) || return 0
+    for rule in "80/tcp HTTP" "443/tcp HTTPS" "443/udp QUIC (HTTP/3)"; do
+        port=${rule%% *} name=${rule#* }
+        grep -qxF "ufw allow $port comment '$name'" <<<"$rules" || continue
+        if grep -qE "^ufw allow $port( |\$)" "$BEFORE_DIR/ufw" 2>/dev/null; then
+            KEPT+=("firewall: port $port was open before Phantom")
+        elif ufw delete allow "$port" >/dev/null 2>&1; then
+            DONE+=("firewall: port $port closed (to open it: ufw allow $port)")
+        else
+            KEPT+=("firewall: port $port could not be closed. To do that: ufw delete allow $port")
+        fi
+    done
+    KEPT+=("firewall: ufw stays on, and SSH stays open")
+}
+
+remove_certificate() {
+    local name
+    name=$(cat "$BEFORE_DIR/certificate" "$DOMAIN_FILE" 2>/dev/null | head -1) || true
+    [ -n "$name" ] && validate_domain "$name" && [ -d "/etc/letsencrypt/live/$name" ] || return 0
+    if [ -f "$BEFORE_DIR/certificate" ] && ! grep -rqs "letsencrypt/live/$name" /etc/nginx /etc/apache2 /etc/httpd /etc/caddy /etc/haproxy &&
+        certbot delete --non-interactive --cert-name "$name" >/dev/null 2>&1; then
+        DONE+=("the certificate for $name")
+    else
+        KEPT+=("the certificate for $name. To delete it: certbot delete --cert-name $name")
+    fi
+}
+
+uninstall() {
+    detect_os
+    local f left item found=""
+    for f in "${OWN_FILES[@]}"; do
+        [ ! -e "$f" ] || found=yes
+    done
+    if [ -z "$found" ]; then
+        info "Phantom is not installed here. There is nothing to remove."
+        return 0
+    fi
+    echo ""
+    echo "  This removes:"
+    echo "    Phantom, its services, its users and passwords ($CONFIG_DIR)"
+    echo "    the network settings in $SYSCTL_FILE"
+    echo "    the firewall rules for ports 80 and 443 that Phantom has added"
+    echo "    Phantom's website settings; Nginx gets its original ones back"
+    echo "  This stays:"
+    echo "    SSH, the firewall itself, other websites, and packages like nginx"
+    echo ""
+    echo "  Every link stops working. There is no way back."
+    read -rp "Remove Phantom? [y/N]: " CONFIRM || CONFIRM=""
+    if [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ]; then
+        info "Nothing has been removed."
+        return 0
+    fi
+    set +e
+    DONE=() KEPT=()
+    systemctl disable --now "${UNITS[@]}" >/dev/null 2>&1
     rm -f "$SERVICE_FILE_TCP" "$SERVICE_FILE_QUIC" "$SERVICE_FILE_LEGACY"
-    rm -rf /etc/phantom/
-    rm -f /etc/sysctl.d/99-phantom.conf /etc/letsencrypt/renewal-hooks/deploy/phantom-reload.sh
-    userdel "$PHANTOM_USER" 2>/dev/null || true
     systemctl daemon-reload
-    info "Phantom has been uninstalled."
-    info "Note: Nginx config was modified during install. To fully revert, run:"
-    info "  apt-get install --reinstall nginx-common  # on Debian/Ubuntu"
-    info "  yum reinstall nginx                       # on RedHat/CentOS"
+    systemctl reset-failed "${UNITS[@]}" 2>/dev/null
+    rm -f "$PHANTOM_DIR/phantom-server" "$PHANTOM_DIR/phantom-server.new" "$CERT_HOOK"
+    DONE+=("phantom-server and its services")
+    if [ -f "$SYSCTL_FILE" ]; then
+        rm -f "$SYSCTL_FILE"
+        if [ -s "$BEFORE_DIR/sysctl" ] && sysctl -q -p "$BEFORE_DIR/sysctl" >/dev/null 2>&1; then
+            DONE+=("network settings: as before")
+        else
+            DONE+=("network settings: as before after the next restart")
+        fi
+    fi
+    restore_website
+    close_ports
+    remove_certificate
+    rm -rf "$CONFIG_DIR"
+    userdel "$PHANTOM_USER" 2>/dev/null
+    DONE+=("users, passwords and settings")
+
+    echo ""
+    info "Removed or put back:"
+    for item in "${DONE[@]}"; do echo "      $item"; done
+    KEPT+=("the system's log, with what Phantom wrote there")
+    info "Still here:"
+    for item in "${KEPT[@]}"; do echo "      $item"; done
+    left=""
+    for f in "${OWN_FILES[@]}"; do
+        [ ! -e "$f" ] || left="$left $f"
+    done
+    [ -z "$left" ] || error "These could not be removed:$left"
+    info "Phantom has been removed."
 }
 
 # ============================================================
@@ -1085,40 +1461,112 @@ except Exception:
 PYEOF
 }
 
+# Keeps a copy of everything that an upgrade replaces, until the new version works.
+keep_copy() {
+    local f u
+    install -d -m 700 "$WORK/old"
+    for f in "${OWN_FILES[@]}"; do
+        [ ! -e "$f" ] || cp -a --parents "$f" "$WORK/old"
+    done
+    WERE_ENABLED=() WERE_ACTIVE=()
+    for u in "${UNITS[@]}"; do
+        ! systemctl is-enabled --quiet "$u" 2>/dev/null || WERE_ENABLED+=("$u")
+        ! systemctl is-active --quiet "$u" 2>/dev/null || WERE_ACTIVE+=("$u")
+    done
+}
+
+# Runs while everything is being ended: it goes on after a failure, and does not
+# lose a password because a disk is full.
+go_back() {
+    warn "Going back to the previous version ..."
+    local f u bad=""
+    systemctl disable --now "${UNITS[@]}" >/dev/null 2>&1
+    for f in "${OWN_FILES[@]}"; do
+        if [ ! -e "$WORK/old$f" ]; then
+            rm -rf "$f"
+        elif rm -rf "$f.back" && cp -a "$WORK/old$f" "$f.back"; then
+            rm -rf "$f" && mv "$f.back" "$f"
+        else
+            rm -rf "$f.back"
+            bad=yes
+        fi
+    done
+    systemctl daemon-reload
+    systemctl reset-failed "${UNITS[@]}" 2>/dev/null
+    for u in "${WERE_ENABLED[@]}"; do systemctl enable "$u" >/dev/null 2>&1; done
+    for u in "${WERE_ACTIVE[@]}"; do systemctl start "$u"; done
+    for u in "${WERE_ACTIVE[@]}"; do
+        runs "$u" || { why_not "$u"; bad=yes; }
+    done
+    if [ -z "$bad" ]; then
+        info "The previous version is back and runs. Users and passwords are as before."
+    else
+        warn "The previous version is not complete, or does not run. A copy of everything"
+        warn "is in $WORK/old (it contains the passwords)."
+        WORK=""
+    fi
+}
+
 upgrade() {
     require_installed || return 1
-    if [ "$PHANTOM_VERSION" = "unknown" ] || [ -z "$PHANTOM_VERSION" ]; then
-        error "Cannot upgrade — version was not resolved. Re-run with a working network connection, or set PHANTOM_VERSION."
-    fi
-    check_root
+    STEPS=4
+    step 1 "Looking for a newer version"
     detect_os
-    local current
-    current=$("$PHANTOM_DIR/phantom-server" --version 2>/dev/null | awk '{print $2}')
-    info "Upgrading phantom-server ${current:-unknown} -> $PHANTOM_VERSION (users, passwords and certificates are kept)"
-    install -m 600 -o root -g root "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.bak"
+    fetch_version
+    local current worked=no
+    current=$(installed_version)
+    if [ "$current" = "$PHANTOM_VERSION" ]; then
+        info "$current is installed already."
+        read -rp "Install it once more, to repair it? [y/N]: " CONFIRM || CONFIRM=""
+        if [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ]; then return 0; fi
+    else
+        info "${current:-An unknown version} is installed, $PHANTOM_VERSION is available."
+    fi
+
+    step 2 "Downloading Phantom $PHANTOM_VERSION"
     download_phantom
+    read_settings
+    if sign_in "$(tcp_type)" through >/dev/null 2>&1; then worked=yes; fi
+
+    step 3 "Replacing it. Users, passwords and certificates stay"
+    keep_copy
+    ROLLBACK=yes
+    install -m 600 -o root -g root "$CONFIG_DIR/config.json" "$CONFIG_DIR/config.json.bak"
+    install_program
     ensure_user
     migrate_config
     fix_permissions
     configure_sysctl
     install_service
-    info "Upgrade complete. Configured clients keep working. phantom-client can now"
-    info "import a phantom:// link; get a new one with [4] Show users."
-    info "phantom-server now runs as the unprivileged '$PHANTOM_USER' user and resolves"
-    info "targets over encrypted DNS only (Quad9, Cloudflare, AdGuard). To use other"
-    info "servers, set encrypted_dns in $CONFIG_DIR/config.json and run:"
-    info "  systemctl restart phantom-server-tcp phantom-server-quic"
-    warn "phantom-client must be updated to 3.x as well (protocol 0.4: the session is authenticated first)."
-    info "trojan:// apps keep working; sing-box / mihomo multiplex (smux, h2mux) is now supported."
+
+    step 4 "Checking that it works"
+    check_server
+    if [ "$worked" = yes ] && [ "$PASSES" = no ]; then
+        error "With the previous version that request came back."
+    fi
+    ROLLBACK=""
+    echo ""
+    info "Phantom $PHANTOM_VERSION runs. Links and QR codes stay the same."
+    case $current in
+        v1.* | v2.*) warn "Please update phantom-client as well: this version works only with 3.0 and newer." ;;
+    esac
 }
 
 # ============================================================
 # Menu
 # ============================================================
+state() {
+    if [ -f "$CONFIG_DIR/config.json" ]; then
+        echo "$(installed_version) is installed"
+    else
+        echo "not installed"
+    fi
+}
+
 show_menu() {
     while true; do
         echo ""
-        echo -e "${BLUE}  Phantom ${PHANTOM_VERSION}${NC}"
+        echo -e "${BLUE}  Phantom: $(state)${NC}"
         echo -e "${BLUE}  https://github.com/phantom-go/phantom${NC}"
         echo ""
         echo "  [1] Install Phantom"
@@ -1129,57 +1577,91 @@ show_menu() {
         echo "  [6] Remove user"
         echo "  [7] Exit"
         echo ""
-        read -rp "Select an option [1-7]: " OPTION
-        # Management actions handle their own errors with warn()/return — we
-        # don't want a transient failure (e.g. pgrep missing on a minimal
-        # system) to drop the user back to the shell. set -e is restored
-        # before delegating to the install/uninstall paths, which DO want
-        # fast-fail semantics.
+        read -rp "Select an option [1-7]: " OPTION || return 0
+        # Managing users reports errors itself and comes back here; the rest
+        # ends at the first one.
         case $OPTION in
-            1) main; return ;;
+            1) install_phantom; return ;;
             2) upgrade; return ;;
             3) uninstall; return ;;
             4) set +e; show_users;   set -e ;;
             5) set +e; add_user;     set -e ;;
             6) set +e; remove_user;  set -e ;;
-            7) exit 0 ;;
+            7) return 0 ;;
             *) warn "Invalid option. Please select 1-7." ;;
         esac
     done
 }
 
 # ============================================================
-# Main
+# Install
 # ============================================================
-main() {
-    if [ "$PHANTOM_VERSION" = "unknown" ] || [ -z "$PHANTOM_VERSION" ]; then
-        error "Cannot install — version was not resolved. Re-run with a working network connection, or set the PHANTOM_VERSION environment variable."
-    fi
-    check_root
+install_phantom() {
+    local again=""
+    STEPS=8
     if [ -f "$CONFIG_DIR/config.json" ]; then
+        again=yes
         warn "Phantom is already installed. A fresh install generates a NEW password"
         warn "and certificate: every existing link and QR code will stop working."
         warn "To update the software and keep your users, choose [2] Upgrade instead."
-        read -rp "Reinstall from scratch anyway? [y/N]: " CONFIRM
+        read -rp "Reinstall from scratch anyway? [y/N]: " CONFIRM || CONFIRM=""
         if [ "$CONFIRM" != "y" ] && [ "$CONFIRM" != "Y" ]; then
             info "Install cancelled."
-            return
+            return 0
         fi
     fi
+    step 1 "Checking this server"
     detect_os
-    detect_ssh_port
-    install_deps
+    check_ports
+    fetch_version
+    detect_ssh_ports
     ask_domain
-    install_certbot
+
+    step 2 "Downloading Phantom $PHANTOM_VERSION"
     download_phantom
+
+    step 3 "Installing packages"
+    remember
+    [ -n "$again" ] || UNFINISHED=yes
+    install_deps
+    check_domain
+
+    step 4 "Firewall"
+    configure_firewall
+
+    step 5 "Website and certificate"
     ensure_user
     configure_nginx
+    get_certificate
+
+    step 6 "Settings and password"
+    if [ -n "$again" ]; then
+        keep_copy
+        ROLLBACK=yes
+    fi
     generate_config
-    configure_firewall
     configure_sysctl
+
+    step 7 "Starting"
+    install_program
     install_service
+
+    step 8 "Checking that it works"
+    check_server
+    ROLLBACK="" UNFINISHED=""
     print_info
 }
 
-fetch_version
-show_menu
+main() {
+    check_root
+    trap finish EXIT
+    trap 'exit 130' INT TERM HUP
+    WORK=$(mktemp -d)
+    install -m 600 /dev/null "$WORK/log"
+    chmod 711 "$WORK"   # others can go through, to files whose name they know and that are open to them
+    show_menu
+}
+
+# Everything above only defines what to do, so that a download that breaks off does
+# nothing.
+main

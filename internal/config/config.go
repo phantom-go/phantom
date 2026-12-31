@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -216,6 +217,11 @@ func validTransport(t string) bool {
 // InsecurePermissions reports whether the config file is readable or writable
 // by group or other. Client configs hold plaintext passwords and should be
 // mode 0600 on Unix.
+//
+// A file that systemd hands to a service (LoadCredential=) shows a group bit
+// although the group has no access: it lets the service in through an access
+// list, whose limit takes the place of the group's rights. The folder is open to
+// that service alone.
 func InsecurePermissions(path string) bool {
 	if runtime.GOOS == "windows" {
 		return false
@@ -224,7 +230,11 @@ func InsecurePermissions(path string) bool {
 	if err != nil {
 		return false
 	}
-	return fi.Mode().Perm()&0o077 != 0
+	others := os.FileMode(0o077)
+	if dir := os.Getenv("CREDENTIALS_DIRECTORY"); dir != "" && filepath.Dir(path) == filepath.Clean(dir) {
+		others = 0o037 // reading by the "group" is the access list
+	}
+	return fi.Mode().Perm()&others != 0
 }
 
 // InsecureServerPermissions reports whether a server config file is writable

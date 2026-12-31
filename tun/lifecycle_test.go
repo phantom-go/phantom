@@ -165,12 +165,17 @@ func TestSlots(t *testing.T) {
 		slow.Store(i%10 == 0)
 		p.mustDial(to)
 	}
-	time.Sleep(50 * time.Millisecond)
+	// Some may still be waiting for room. Each of them ends another connection, so
+	// for a moment there can be fewer.
+	full := false
+	for end := time.Now().Add(5 * time.Second); !full && time.Now().Before(end); time.Sleep(time.Millisecond) {
+		full = p.tun.Status().TCP == 3 && relays.Load() == 3
+	}
 	if n := most.Load(); n > 3 {
 		t.Errorf("%d relays at once, MaxTCP is 3", n)
 	}
-	if st := p.tun.Status(); st.TCP != 3 || relays.Load() != 3 {
-		t.Errorf("status %+v, %d relays", st, relays.Load())
+	if !full {
+		t.Errorf("status %+v, %d relays", p.tun.Status(), relays.Load())
 	}
 	within(t, 2*time.Second, "Close", func() { p.tun.Close() })
 	if n := relays.Load(); n != 0 {
