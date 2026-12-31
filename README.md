@@ -83,6 +83,16 @@ Run the same line again and choose from the menu:
 - **Safe defaults.** Bans for password guessing, no access to the server's
   private network, services without root rights, signed releases.
 
+## Reviews welcome
+
+The [protocol specification](docs/protocol-spec.md) describes the protocol and
+its cryptography in full. Nobody outside the project has reviewed them yet. If
+this is your field, you are warmly invited: open an issue, whatever the size of
+the finding.
+
+Until then, if being discovered would put you in danger, let Phantom be one of
+several protections, not the only one.
+
 ## Configuration
 
 The installers write these files. Changes by hand need a restart:
