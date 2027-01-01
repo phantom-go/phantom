@@ -3,6 +3,28 @@
 Format: [Keep a Changelog](https://keepachangelog.com/). Versions:
 [Semantic Versioning](https://semver.org/).
 
+## [3.5.1] - 2026-12-31
+
+Only the two installers. The programs and the protocol are unchanged, so there is
+no need to update them.
+
+### Changed
+- New passwords are 32 lowercase letters. Existing ones, also those of one's own
+  choice, work as before.
+
+### Fixed
+- Both installers: after an update that did not work, they could say that the
+  previous version was back when it was not, and delete the copy of it. Now they
+  check, and otherwise keep the copy in `/root` and say where.
+- Both installers: an update counted as successful when the service could not be
+  restarted and the old program was still running.
+- Both installers: with `NO_PROXY` set, the request that shows that the proxy works
+  did not go through it.
+- `docs/client.sh`: a full disk while the link was being changed could damage the
+  settings.
+- `docs/client.sh`: a client started by something else, like cron, had that service
+  restarted in its place.
+
 ## [3.5.0] - 2026-12-30
 
 Installing, updating and uninstalling. Protocol unchanged (0.4). In the programs

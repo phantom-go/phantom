@@ -56,12 +56,11 @@ finish() {
             ;;
         update)
             warn "Going back to the previous version ..."
-            put "$WORK/previous" "$UPDATE_PATH"
-            [ -z "$UPDATE_UNIT" ] || start_again "$UPDATE_UNIT" "The previous version"
+            go_back "$WORK/previous" "$UPDATE_PATH" "$UPDATE_UNIT" "$UPDATE_PATH" "The previous version"
             ;;
         link)
-            install -m 600 -o root -g root "$WORK/config.previous" "$CONFIG"
-            start_again "$SERVICE" "The previous link"
+            warn "Going back to the previous link ..."
+            go_back "$WORK/config.previous" "$CONFIG" "$SERVICE" "$PROGRAM" "The previous link"
             ;;
     esac
     [ -z "$WORK" ] || rm -rf "$WORK"
@@ -170,14 +169,46 @@ download() {
         error "The new program does not run, or is not $VERSION. If programs may not run from $WORK, set TMPDIR=/var/tmp."
 }
 
-# Puts a program in place in one step: a new file under a temporary name, renamed.
-# A program that is running does not notice. One that is replaced keeps its owner
-# and its rights.
-put() { # from, to
-    local mode=755 owner=0 group=0
+# Puts a file in place in one step: a new file under a temporary name, renamed.
+# A program that is running does not notice, and a full disk leaves the old file.
+# One that is replaced keeps its owner and its rights.
+put() { # from, to, rights of a new file
+    local mode=${3:-755} owner=0 group=0
     [ ! -e "$2" ] || read -r mode owner group < <(stat -c '%a %u %g' "$2")
     rm -f "$2.new"
     install -m "$mode" -o "$owner" -g "$group" "$1" "$2.new" && mv -f "$2.new" "$2"
+}
+
+same() { # file, file
+    local sum
+    sum=$(sha256sum <"$1") && [ "$sum" = "$(sha256sum <"$2")" ]
+} 2>/dev/null
+
+# Puts the copy of a file back. Where that fails, the copy stays: it may be the only
+# one.
+go_back() { # copy, its place, service (may be empty), program of the service, what is back
+    if ! same "$1" "$2" && ! { put "$1" "$2" 600 && same "$1" "$2"; }; then
+        rm -f "$2.new"
+        warn "$5 could NOT be put back. Its place is $2"
+        keep "$1"
+    elif [ -z "$3" ]; then
+        info "$5 is back."
+    else
+        start_again "$3" "$4" "$5"
+    fi
+}
+
+# Takes a copy out of the folder that is removed at the end. /tmp may be empty after
+# a restart.
+keep() { # file
+    local dir
+    if dir=$(mktemp -d /root/phantom-client.XXXXXX) && cp -p "$1" "$dir/" && same "$1" "$dir/${1##*/}"; then
+        warn "A copy is here: $dir/${1##*/}"
+    else
+        [ -z "$dir" ] || rm -rf "$dir"
+        warn "A copy is here: $1  Please move it before this machine restarts."
+        WORK=""
+    fi
 }
 
 # ============================================================
@@ -290,18 +321,21 @@ listening() { # address; an unknown one is taken to be right
 }
 
 # Whether a request goes through the proxy and comes back. It goes to GitHub, where
-# the program came from, so that nobody else learns of it.
+# the program came from, so that nobody else learns of it. Exceptions from the proxy
+# that are set on this machine would make it a request without the proxy.
 passes() { # address
-    curl -fsS -o /dev/null --max-time 20 --proxy "socks5h://$1" "$REPO/releases/latest" 2>/dev/null
+    env -u NO_PROXY -u no_proxy curl -q -fsS -o /dev/null --max-time 20 --proxy "socks5h://$1" "$REPO/releases/latest" 2>/dev/null
 }
 
 # Waits until the service runs, and goes on running: one that ends at once is
-# started again by systemd, and looks well in between.
-runs() { # service, address of the proxy
+# started again by systemd, and looks well in between. With a program, it has to be
+# that file: a process from before a replacement runs one that is gone.
+runs() { # service, address of the proxy, program (may be empty)
     local pid before=""
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        pid=$(systemctl show -p MainPID --value "$1")
-        if [ "$pid" != 0 ] && [ "$pid" = "$before" ] && listening "$2"; then
+        pid=$(systemctl show -p MainPID --value "$1") || pid=""
+        if [[ $pid =~ ^[1-9][0-9]*$ ]] && [ "$pid" = "$before" ] && listening "$2" &&
+            { [ -z "$3" ] || [ "/proc/$pid/exe" -ef "$3" ]; }; then
             return 0
         fi
         before=$pid
@@ -318,13 +352,12 @@ why_not() { # service
     printf '%s\n' "$said" | sed 's/^/      /'
 }
 
-start_again() { # service, what is back
+start_again() { # service, its program, what is back
     systemctl reset-failed "$1" 2>/dev/null   # too many failures would keep it from starting
-    systemctl restart "$1"
-    if runs "$1" "${PROXY:-}"; then
-        info "$2 is back and runs."
+    if systemctl restart "$1" && runs "$1" "${PROXY:-}" "$2"; then
+        info "$3 is back and runs."
     else
-        warn "$2 is back, but does not run:"
+        warn "$3 is back, but does not run:"
         why_not "$1"
     fi
 }
@@ -362,7 +395,7 @@ install_client() {
     systemctl daemon-reload
     systemctl enable --now "$SERVICE" >/dev/null 2>&1 || true
     PROXY=$(proxy_address "$CONFIG")
-    if ! runs "$SERVICE" "$PROXY"; then
+    if ! runs "$SERVICE" "$PROXY" "$PROGRAM"; then
         why_not "$SERVICE"
         error "phantom-client does not start."
     fi
@@ -419,8 +452,8 @@ update_client() { # program, service (may be empty), address of the proxy (may b
         warn "No service runs it here. Please stop and start it the way you started it."
         return
     fi
-    systemctl restart "$2" || true
-    runs "$2" "$3" || { why_not "$2"; error "The new version does not start."; }
+    systemctl restart "$2" || { why_not "$2"; error "The service could not be restarted."; }
+    runs "$2" "$3" "$1" || { why_not "$2"; error "The new version does not start."; }
     if [ "$worked" = yes ] && ! passes "$3" && ! passes "$3"; then
         error "Requests no longer come back with the new version."
     fi
@@ -445,10 +478,10 @@ change_link() {
     step 2 2 "Using it"
     cp -p "$CONFIG" "$WORK/config.previous"
     ROLLBACK="link"
-    install -m 600 -o root -g root "$WORK/link/config.json" "$CONFIG"
-    systemctl restart "$SERVICE" || true
+    put "$WORK/link/config.json" "$CONFIG" 600
+    systemctl restart "$SERVICE" || { why_not "$SERVICE"; error "The service could not be restarted."; }
     PROXY=$(proxy_address "$CONFIG")
-    if ! runs "$SERVICE" "$PROXY"; then
+    if ! runs "$SERVICE" "$PROXY" "$PROGRAM"; then
         why_not "$SERVICE"
         error "phantom-client does not start with it."
     fi
@@ -488,7 +521,10 @@ foreign_client() { # process
     program=$(readlink "/proc/$1/exe")
     program=${program% (deleted)}
     unit=$(ps -o unit= -p "$1" | tr -d ' ')
+    # Only a service of its own: one that merely started it, like cron, would be
+    # restarted in its place.
     case $unit in *.service) ;; *) unit="" ;; esac
+    [ -z "$unit" ] || [ "$(systemctl show -p MainPID --value "$unit")" = "$1" ] || unit=""
     while IFS= read -r -d '' arg; do
         [ -z "$next" ] || settings=$arg
         next=""

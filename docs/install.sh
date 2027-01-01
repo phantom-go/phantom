@@ -464,13 +464,7 @@ get_certificate() {
 generate_config() {
     mkdir -p "$CONFIG_DIR"
 
-    if [ -r /proc/sys/kernel/random/uuid ]; then
-        PASSWORD=$(cat /proc/sys/kernel/random/uuid)
-    elif command -v uuidgen &>/dev/null; then
-        PASSWORD=$(uuidgen | tr '[:upper:]' '[:lower:]')
-    else
-        PASSWORD=$(openssl rand -hex 16 | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/')
-    fi
+    PASSWORD=$(new_password) || error "No password could be made."
 
     install -d -m 750 -o root -g "$PHANTOM_USER" "$TLS_DIR"
     CERT_FILE="$TLS_DIR/cert.pem"
@@ -762,7 +756,8 @@ EOF
         systemctl disable --now phantom-server-quic >/dev/null 2>&1 || true
     fi
     systemctl enable "${ACTIVE_UNITS[@]}" >/dev/null 2>&1
-    systemctl restart "${ACTIVE_UNITS[@]}" || true   # check_server tells what is wrong
+    RESTARTED=yes
+    systemctl restart "${ACTIVE_UNITS[@]}" || RESTARTED=no   # check_server tells what is wrong
 }
 
 # ============================================================
@@ -770,12 +765,14 @@ EOF
 # ============================================================
 
 # Waits until a service runs, and goes on running: one that ends at once is started
-# again by systemd, and looks well in between.
+# again by systemd, and looks well in between. It has to be the program that is in
+# place now: a process from before a replacement runs a file that is gone.
 runs() { # service
     local pid before=""
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        pid=$(systemctl show -p MainPID --value "$1")
-        if [ "$pid" != 0 ] && [ "$pid" = "$before" ]; then return 0; fi
+        pid=$(systemctl show -p MainPID --value "$1") || pid=""
+        if [[ $pid =~ ^[1-9][0-9]*$ ]] && [ "$pid" = "$before" ] &&
+            [ "/proc/$pid/exe" -ef "$PHANTOM_DIR/phantom-server" ]; then return 0; fi
         before=$pid
         sleep 1
     done
@@ -794,7 +791,8 @@ why_not() { # service
 # Signs in to the server like any client, with the first password and the client of
 # the same release. That one runs without rights and gets the link through its
 # input. With "through", a request also goes to GitHub and back: it shows that the
-# server finds addresses and reaches the internet.
+# server finds addresses and reaches the internet. Exceptions from the proxy that are
+# set on this machine would make it a request without the server.
 sign_in() { # tcp, ws or quic; "through"
     local HOST=127.0.0.1 ALLOW_INSECURE=1 CERT_PIN port=${LISTEN##*:} dir="$WORK/try" at link
     case ${LISTEN%:*} in "" | 0.0.0.0 | "[::]") ;; *) HOST=${LISTEN%:*}; HOST=${HOST//[\[\]]/} ;; esac
@@ -814,7 +812,7 @@ sign_in() { # tcp, ws or quic; "through"
         --inh-caps=-all "$WORK/phantom-client" --config "$dir/d.json") >"$WORK/log" 2>&1 &
     TEST_CLIENT=$!
     local status=0
-    curl -fsS -o /dev/null --max-time 20 --retry 5 --retry-delay 1 --retry-connrefused --proxy "socks5h://$at" \
+    env -u NO_PROXY -u no_proxy curl -q -fsS -o /dev/null --max-time 20 --retry 5 --retry-delay 1 --retry-connrefused --proxy "socks5h://$at" \
         https://github.com/phantom-go/phantom/releases/latest 2>/dev/null || status=1
     kill "$TEST_CLIENT" 2>/dev/null || true
     wait "$TEST_CLIENT" 2>/dev/null || true
@@ -838,6 +836,7 @@ check_server() {
     for unit in "${ACTIVE_UNITS[@]}"; do
         runs "$unit" || { why_not "$unit"; error "$unit does not start."; }
     done
+    [ "$RESTARTED" = yes ] || error "The services could not be restarted."
     info "It runs, and starts with the machine."
     read_settings
     sign_in "$(tcp_type)" || { why_no_sign_in; error "Signing in over TCP fails."; }
@@ -950,14 +949,13 @@ random_ws_path() {
     fi
 }
 
+# 32 letters, each as likely as the others: 150 bits. About 100 of the 1024 bytes
+# are letters.
 new_password() {
-    if [ -r /proc/sys/kernel/random/uuid ]; then
-        cat /proc/sys/kernel/random/uuid
-    elif command -v uuidgen &>/dev/null; then
-        uuidgen | tr '[:upper:]' '[:lower:]'
-    else
-        openssl rand -hex 16 | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'
-    fi
+    local letters
+    letters=$(head -c 1024 /dev/urandom | LC_ALL=C tr -dc 'a-z')
+    letters=${letters:0:32}
+    [ "${#letters}" -eq 32 ] && printf '%s' "$letters"
 }
 
 # Recover the deployment's HOST (domain or IP) and ALLOW_INSECURE flag
@@ -1193,7 +1191,7 @@ add_user() {
     resolve_host_mode
 
     local new_pw
-    new_pw=$(new_password)
+    new_pw=$(new_password) || { warn "No password could be made. Nothing has been changed."; return; }
     PASSWORDS_ARR+=("$new_pw")
     save_passwords
     reload_service
@@ -1475,34 +1473,51 @@ keep_copy() {
     done
 }
 
-# Runs while everything is being ended: it goes on after a failure, and does not
-# lose a password because a disk is full.
+# Puts one file or folder back, or removes what was not there. The copy is complete
+# before anything goes, so that no password is lost because a disk is full.
+put_back() { # path
+    local old="$WORK/old$1"
+    rm -rf "$1.back"
+    if [ ! -e "$old" ]; then
+        rm -rf "$1"
+        if [ -e "$1" ]; then return 1; fi
+        return 0   # without a number, it would be the status from before the trap
+    fi
+    cp -a "$old" "$1.back" && rm -rf "$1" && mv -T "$1.back" "$1" && diff -rq "$old" "$1" >/dev/null && return 0
+    rm -rf "$1.back"
+    return 1
+}
+
+# Runs while everything is being ended: it goes on after a failure. It says that the
+# previous version is back only when all of it is, and keeps the copy otherwise.
 go_back() {
     warn "Going back to the previous version ..."
-    local f u bad=""
+    local f u dir bad=""
     systemctl disable --now "${UNITS[@]}" >/dev/null 2>&1
     for f in "${OWN_FILES[@]}"; do
-        if [ ! -e "$WORK/old$f" ]; then
-            rm -rf "$f"
-        elif rm -rf "$f.back" && cp -a "$WORK/old$f" "$f.back"; then
-            rm -rf "$f" && mv "$f.back" "$f"
-        else
-            rm -rf "$f.back"
-            bad=yes
-        fi
+        put_back "$f" || { warn "$f could NOT be put back."; bad=yes; }
     done
-    systemctl daemon-reload
+    systemctl daemon-reload || bad=yes
     systemctl reset-failed "${UNITS[@]}" 2>/dev/null
-    for u in "${WERE_ENABLED[@]}"; do systemctl enable "$u" >/dev/null 2>&1; done
-    for u in "${WERE_ACTIVE[@]}"; do systemctl start "$u"; done
+    for u in "${WERE_ENABLED[@]}"; do systemctl enable "$u" >/dev/null 2>&1 || bad=yes; done
+    for u in "${WERE_ACTIVE[@]}"; do systemctl start "$u" || bad=yes; done
     for u in "${WERE_ACTIVE[@]}"; do
         runs "$u" || { why_not "$u"; bad=yes; }
     done
-    if [ -z "$bad" ]; then
+    if [ -z "$bad" ] && [ "${#WERE_ACTIVE[@]}" -gt 0 ]; then
         info "The previous version is back and runs. Users and passwords are as before."
+        return
+    elif [ -z "$bad" ]; then
+        info "The previous version is back. It did not run before, so it has not been started."
+        return
+    fi
+    warn "The previous version is not complete, or does not run. A copy of everything,"
+    # /tmp may be empty after a restart.
+    if dir=$(mktemp -d /root/phantom-before.XXXXXX) && cp -a "$WORK/old/." "$dir/" && diff -rq "$WORK/old" "$dir" >/dev/null; then
+        warn "with the passwords, is in $dir"
     else
-        warn "The previous version is not complete, or does not run. A copy of everything"
-        warn "is in $WORK/old (it contains the passwords)."
+        [ -z "$dir" ] || rm -rf "$dir"
+        warn "with the passwords, is in $WORK/old  Please move it before this machine restarts."
         WORK=""
     fi
 }
